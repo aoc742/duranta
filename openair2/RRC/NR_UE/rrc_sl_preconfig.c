@@ -48,7 +48,7 @@ static void prepare_NR_SL_SyncConfig(NR_SL_SyncConfig_r16_t *sl_syncconfig)
   sl_syncconfig->sl_SyncRefDiffHyst_r16 = NULL;
 
   // Filtering for SL RSRP
-  sl_syncconfig->sl_filterCoefficient_r16 = NULL;
+  sl_syncconfig->sl_FilterCoefficient_r16 = NULL;
 
   // SSB Periodicity within 16 frames.
   sl_syncconfig->sl_SSB_TimeAllocation1_r16 = calloc(1, sizeof(NR_SL_SSB_TimeAllocation_r16_t));

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LicenseRef-CSSL-1.0
 
-set(NR_RRC_VERSION 17 3 0)
+set(NR_RRC_VERSION 18 8 0)
 make_version(NR_RRC_cc ${NR_RRC_VERSION})
 string(REPLACE ";" "." NR_RRC_RELEASE "${NR_RRC_VERSION}")
 
@@ -8,16 +8,32 @@ if(NR_RRC_RELEASE VERSION_EQUAL "16.4.1")
   include(ASN.1/nr-rrc-16.4.1.cmake)
 elseif(NR_RRC_RELEASE VERSION_EQUAL "17.3.0")
   include(ASN.1/nr-rrc-17.3.0.cmake)
+elseif(NR_RRC_RELEASE VERSION_EQUAL "18.8.0")
+  include(ASN.1/nr-rrc-18.8.0.cmake)
 else()
   message(FATAL_ERROR "unknown NR_RRC_RELEASE ${NR_RRC_RELEASE}")
 endif()
 
-run_asn1c(${CMAKE_CURRENT_SOURCE_DIR}/${NR_RRC_GRAMMAR}
-          "NR_"
-          OUTPUT ${nr_rrc_source} ${nr_rrc_headers}
-          OPTIONS -pdu=all -fcompound-names -gen-UPER -no-gen-BER -no-gen-JER -no-gen-OER -gen-APER -no-gen-example -findirect-choice
-          COMMENT "NR RRC source files"
-)
+if(NR_RRC_RELEASE VERSION_EQUAL "18.8.0")
+  add_custom_command(
+    OUTPUT ${nr_rrc_source} ${nr_rrc_headers}
+    COMMAND ${CMAKE_COMMAND} -E env ASN1C_PREFIX=NR_
+            ${ASN1C_EXEC} -pdu=all -fcompound-names -gen-UPER -no-gen-BER -no-gen-JER -no-gen-OER -gen-APER -no-gen-example -findirect-choice
+            -D ${CMAKE_CURRENT_BINARY_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/${NR_RRC_GRAMMAR}
+    COMMAND python3 -c "import pathlib; p = pathlib.Path('${CMAKE_CURRENT_BINARY_DIR}/NR_CA-BandwidthClassNR-r17.h'); s = p.read_text(); s = s.replace('NR_CA_BandwidthClassNR_r17_t\\t= 2,', 'NR_CA_BandwidthClassNR_r17_t_val\\t= 2,'); assert 'NR_CA_BandwidthClassNR_r17_t_val' in s; p.write_text(s)"
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${NR_RRC_GRAMMAR} asn1c ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt
+    COMMENT "Generating NR RRC source files from ${NR_RRC_GRAMMAR}"
+    VERBATIM
+  )
+else()
+  run_asn1c(${CMAKE_CURRENT_SOURCE_DIR}/${NR_RRC_GRAMMAR}
+            "NR_"
+            OUTPUT ${nr_rrc_source} ${nr_rrc_headers}
+            OPTIONS -pdu=all -fcompound-names -gen-UPER -no-gen-BER -no-gen-JER -no-gen-OER -gen-APER -no-gen-example -findirect-choice
+            COMMENT "NR RRC source files"
+  )
+endif()
 
 # Many other targets include NR RRC ASN.1 headers, without actually needing the
 # actual library (asn1_nr_rrc). Therefore, below we create the INTERFACE
