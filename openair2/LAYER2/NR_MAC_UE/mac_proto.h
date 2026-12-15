@@ -160,6 +160,13 @@ typedef struct {
     uint8_t lcg_bsr[8];
   } bsr;
   enum { b_none, b_long, b_short, b_short_trunc, b_long_trunc } type_bsr;
+  bool has_ext_bsr;
+  uint8_t ext_bsr_elcid;
+  uint8_t ext_lcg_bitmap[32];
+  uint8_t ext_lcg_bsr[NR_MAX_IAB_LCGID];
+  bool has_preemptive_bsr;
+  uint8_t preemptive_lcg_bitmap;
+  uint8_t preemptive_bs_levels[NR_MAX_NUM_LCGID];
 } type_bsr_t;
 
 int nr_write_ce_ulsch_pdu(uint8_t *mac_ce, NR_SINGLE_ENTRY_PHR_MAC_CE *power_headroom, const type_bsr_t *bsr, uint8_t *mac_ce_end);
@@ -169,6 +176,8 @@ typedef struct {
   uint sdu_length_total;
   NR_SINGLE_ENTRY_PHR_MAC_CE phr;
   type_bsr_t bsr;
+  bool has_desired_guard_symbols;
+  nr_mac_iab_guard_symbols_ce_t desired_guard_symbols;
   uint8_t *pdu_end;
   uint8_t *end_for_tailer;
   uint8_t *cur_ptr;
@@ -176,8 +185,42 @@ typedef struct {
   // int highest_priority = 16;
   //  variable used to store the lcid data status during lcp
   bool lcids_data_status[NR_MAX_NUM_LCID];
+  bool bh_lcids_data_status[NR_MAX_BH_RLC_CH];
   uint32_t lcp_allocation_counter;
 } NR_UE_MAC_CE_INFO;
+
+int nr_mac_find_bh_lc_idx(const NR_UE_MAC_INST_t *mac, logical_chan_id_t lcid);
+int nr_mac_register_bh_lc(NR_UE_MAC_INST_t *mac,
+                          logical_chan_id_t lcid,
+                          uint16_t bh_rlc_ch_id,
+                          uint8_t lcg_id,
+                          long priority,
+                          uint32_t pbr,
+                          uint32_t bucket_size,
+                          int sr_id);
+int nr_mac_release_bh_lc(NR_UE_MAC_INST_t *mac, logical_chan_id_t lcid);
+bool *nr_mac_get_lc_data_status_ptr(NR_UE_MAC_CE_INFO *ce, const NR_UE_MAC_INST_t *mac, logical_chan_id_t lcid);
+uint32_t *nr_mac_get_lc_bytes_tot_ptr(uint32_t *lcids_bytes_tot,
+                                      uint32_t *bh_lcids_bytes_tot,
+                                      const NR_UE_MAC_INST_t *mac,
+                                      logical_chan_id_t lcid);
+void nr_ue_trigger_preemptive_bsr(NR_UE_MAC_INST_t *mac, const uint32_t *lcg_bytes, size_t num_lcgs);
+int nr_ue_trigger_desired_guard_symbols(NR_UE_MAC_INST_t *mac, uint8_t serving_cell_id, uint8_t scs, const uint8_t nmb_gs[8]);
+int nr_ue_pack_preemptive_bsr_subpdu(uint8_t *out,
+                                     size_t out_cap,
+                                     bool is_ext_256,
+                                     const uint8_t *lcg_bitmap,
+                                     const uint8_t *bs_levels);
+int nr_ue_pack_ext_long_bsr_subpdu(uint8_t *out,
+                                   size_t out_cap,
+                                   bool truncated,
+                                   const uint8_t lcg_bitmap[32],
+                                   const uint8_t bs_levels[NR_MAX_IAB_LCGID]);
+int nr_ue_pack_desired_guard_symbols_subpdu(uint8_t *out,
+                                            size_t out_cap,
+                                            uint8_t serving_cell_id,
+                                            uint8_t scs,
+                                            const uint8_t nmb_gs[8]);
 
 void ue_dci_configuration(NR_UE_MAC_INST_t *mac, fapi_nr_dl_config_request_t *dl_config, const frame_t frame, const int slot);
 void set_precoding_information_parameters(nfapi_nr_ue_pusch_pdu_t *pusch_config_pdu,
@@ -638,6 +681,23 @@ void nr_ue_get_sdu_mac_ce_pre(NR_UE_MAC_INST_t *mac,
                                      NR_UE_MAC_CE_INFO *mac_ce_p,
                                      int tx_power,
                                      int P_CMAX);
+void nr_ue_get_sdu_mac_ce_pre_ext(NR_UE_MAC_INST_t *mac,
+                                  frame_t frame,
+                                  slot_t slot,
+                                  uint8_t *ulsch_buffer,
+                                  uint32_t buflen,
+                                  uint32_t *LCG_bytes,
+                                  const uint32_t *ext_LCG_bytes,
+                                  NR_UE_MAC_CE_INFO *mac_ce_p,
+                                  int tx_power,
+                                  int P_CMAX);
+void nr_ue_get_sdu_mac_ce_post(NR_UE_MAC_INST_t *mac,
+                               frame_t frame,
+                               slot_t slot,
+                               NR_UE_MAC_CE_INFO *mac_ce_p,
+                               uint32_t *LCG_bytes,
+                               uint32_t *ext_LCG_bytes,
+                               bool *BSRsent);
 
 #endif
 /** @}*/

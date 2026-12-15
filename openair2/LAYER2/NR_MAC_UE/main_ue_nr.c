@@ -209,6 +209,15 @@ void reset_mac_inst(NR_UE_MAC_INST_t *nr_mac)
     nr_mac->scheduling_info.lc_sched_info[i].Bj = 0;
     nr_timer_stop(&nr_mac->scheduling_info.lc_sched_info[i].Bj_timer);
   }
+  for (int i = 0; i < NR_MAX_BH_RLC_CH; i++) {
+    if (nr_mac->scheduling_info.bh_lc_table[i].active) {
+      nr_mac->scheduling_info.bh_lc_table[i].sched_info.Bj = 0;
+      nr_mac->scheduling_info.bh_lc_table[i].sched_info.LCID_buffer_remain = 0;
+      nr_timer_stop(&nr_mac->scheduling_info.bh_lc_table[i].sched_info.Bj_timer);
+    }
+  }
+  nr_mac->scheduling_info.preemptive_bsr_pending = false;
+  nr_mac->scheduling_info.desired_guard_symbols_pending = false;
   if (nr_mac->data_inactivity_timer)
     nr_timer_stop(nr_mac->data_inactivity_timer);
   nr_timer_stop(&nr_mac->time_alignment_timer);
@@ -304,6 +313,8 @@ void release_mac_configuration(NR_UE_MAC_INST_t *mac, NR_UE_MAC_reset_cause_t ca
   if (cause == GO_TO_IDLE_KEEP_CAMPED) {
     for (int i = mac->lc_ordered_list.count; i > 0; i--)
       asn_sequence_del(&mac->lc_ordered_list, i - 1, 1);
+    memset(mac->scheduling_info.bh_lc_table, 0, sizeof(mac->scheduling_info.bh_lc_table));
+    mac->scheduling_info.iab_ext_lcg_enabled = false;
     for (int i = mac->dl_BWPs.count - 1; i >= 1; i--)
       release_dl_BWP(mac, i);
     for (int i = mac->ul_BWPs.count - 1; i >= 1; i--)
@@ -322,6 +333,8 @@ void release_mac_configuration(NR_UE_MAC_INST_t *mac, NR_UE_MAC_reset_cause_t ca
     asn1cFreeStruc(asn_DEF_NR_TDD_UL_DL_ConfigCommon, mac->tdd_UL_DL_ConfigurationCommon);
     for (int i = mac->lc_ordered_list.count; i > 0 ; i--)
       asn_sequence_del(&mac->lc_ordered_list, i - 1, 1);
+    memset(mac->scheduling_info.bh_lc_table, 0, sizeof(mac->scheduling_info.bh_lc_table));
+    mac->scheduling_info.iab_ext_lcg_enabled = false;
   }
 
   asn1cFreeStruc(asn_DEF_NR_CrossCarrierSchedulingConfig, sc->crossCarrierSchedulingConfig);

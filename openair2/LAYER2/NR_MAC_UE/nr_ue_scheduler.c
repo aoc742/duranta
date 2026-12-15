@@ -89,16 +89,152 @@ static nr_lcordered_info_t *get_lc_info_from_lcid(NR_UE_MAC_INST_t *mac, NR_Logi
   return lc_info;
 }
 
-static int lcid_buffer_index(NR_LogicalChannelIdentity_t lcid)
+static int bh_lcid_cmp(const void *a, const void *b)
 {
-  AssertFatal(lcid > 0 && lcid <= NR_MAX_NUM_LCID, "Invalid LCID %ld\n", lcid);
-  return lcid - 1;
+  long priority_a = (*(const nr_lcordered_info_t *const *)a)->priority;
+  long priority_b = (*(const nr_lcordered_info_t *const *)b)->priority;
+  if (priority_a < priority_b)
+    return -1;
+  if (priority_a > priority_b)
+    return 1;
+  return 0;
+}
+
+int nr_mac_find_bh_lc_idx(const NR_UE_MAC_INST_t *mac, logical_chan_id_t lcid)
+{
+  if (!mac || !nr_mac_is_bh_elcid(lcid))
+    return -1;
+  for (int i = 0; i < NR_MAX_BH_RLC_CH; i++) {
+    if (mac->scheduling_info.bh_lc_table[i].active && mac->scheduling_info.bh_lc_table[i].lcid == lcid)
+      return i;
+  }
+  return -1;
 }
 
 NR_LC_SCHEDULING_INFO *get_scheduling_info_from_lcid(NR_UE_MAC_INST_t *mac, NR_LogicalChannelIdentity_t lcid)
 {
-  int idx = lcid_buffer_index(lcid);
-  return &mac->scheduling_info.lc_sched_info[idx];
+  if (!mac)
+    return NULL;
+  if (lcid >= 1 && lcid <= NR_MAX_NUM_LCID)
+    return &mac->scheduling_info.lc_sched_info[lcid - 1];
+  int bh_idx = nr_mac_find_bh_lc_idx(mac, (logical_chan_id_t)lcid);
+  if (bh_idx >= 0)
+    return &mac->scheduling_info.bh_lc_table[bh_idx].sched_info;
+  return NULL;
+}
+
+bool *nr_mac_get_lc_data_status_ptr(NR_UE_MAC_CE_INFO *ce, const NR_UE_MAC_INST_t *mac, logical_chan_id_t lcid)
+{
+  if (!ce)
+    return NULL;
+  if (lcid >= 1 && lcid <= NR_MAX_NUM_LCID)
+    return &ce->lcids_data_status[lcid - 1];
+  int bh_idx = nr_mac_find_bh_lc_idx(mac, lcid);
+  if (bh_idx >= 0)
+    return &ce->bh_lcids_data_status[bh_idx];
+  return NULL;
+}
+
+uint32_t *nr_mac_get_lc_bytes_tot_ptr(uint32_t *lcids_bytes_tot,
+                                      uint32_t *bh_lcids_bytes_tot,
+                                      const NR_UE_MAC_INST_t *mac,
+                                      logical_chan_id_t lcid)
+{
+  if (lcid >= 1 && lcid <= NR_MAX_NUM_LCID)
+    return lcids_bytes_tot ? &lcids_bytes_tot[lcid - 1] : NULL;
+  int bh_idx = nr_mac_find_bh_lc_idx(mac, lcid);
+  if (bh_idx >= 0 && bh_lcids_bytes_tot)
+    return &bh_lcids_bytes_tot[bh_idx];
+  return NULL;
+}
+
+int nr_mac_register_bh_lc(NR_UE_MAC_INST_t *mac,
+                          logical_chan_id_t lcid,
+                          uint16_t bh_rlc_ch_id,
+                          uint8_t lcg_id,
+                          long priority,
+                          uint32_t pbr,
+                          uint32_t bucket_size,
+                          int sr_id)
+{
+  if (!mac || !nr_mac_is_bh_elcid(lcid) || priority < 1 || priority > 16)
+    return -1;
+
+  int slot_idx = nr_mac_find_bh_lc_idx(mac, lcid);
+  if (slot_idx < 0) {
+    for (int i = 0; i < NR_MAX_BH_RLC_CH; i++) {
+      if (!mac->scheduling_info.bh_lc_table[i].active) {
+        slot_idx = i;
+        break;
+      }
+    }
+  }
+  if (slot_idx < 0)
+    return -1;
+
+  nr_bh_lc_entry_t *entry = &mac->scheduling_info.bh_lc_table[slot_idx];
+  memset(entry, 0, sizeof(*entry));
+  entry->active = true;
+  entry->lcid = lcid;
+  entry->bh_rlc_ch_id = bh_rlc_ch_id;
+  entry->lcg_id = lcg_id;
+  entry->sched_info.LCGID = lcg_id;
+  entry->sched_info.LCID_buffer_remain = 0;
+  entry->sched_info.Bj = 0;
+  nr_timer_setup(&entry->sched_info.Bj_timer, UINT_MAX, 1);
+  nr_timer_start(&entry->sched_info.Bj_timer);
+
+  if (lcg_id >= NR_MAX_NUM_LCGID)
+    mac->scheduling_info.iab_ext_lcg_enabled = true;
+
+  nr_lcordered_info_t *lc_info = get_lc_info_from_lcid(mac, (NR_LogicalChannelIdentity_t)lcid);
+  if (!lc_info) {
+    lc_info = calloc(1, sizeof(*lc_info));
+    if (!lc_info) {
+      memset(entry, 0, sizeof(*entry));
+      return -1;
+    }
+    lc_info->lcid = (NR_LogicalChannelIdentity_t)lcid;
+    ASN_SEQUENCE_ADD(&mac->lc_ordered_list, lc_info);
+  }
+  lc_info->priority = priority;
+  lc_info->pbr = pbr;
+  lc_info->bucket_size = bucket_size;
+  lc_info->sr_id = sr_id;
+  lc_info->rb.type = NR_LCID_DRB;
+  lc_info->rb.choice.drb_id = 1;
+  lc_info->rb_suspended = false;
+
+  if (mac->lc_ordered_list.count > 1)
+    qsort(mac->lc_ordered_list.array, mac->lc_ordered_list.count, sizeof(nr_lcordered_info_t *), bh_lcid_cmp);
+
+  return 0;
+}
+
+int nr_mac_release_bh_lc(NR_UE_MAC_INST_t *mac, logical_chan_id_t lcid)
+{
+  if (!mac || !nr_mac_is_bh_elcid(lcid))
+    return -1;
+
+  for (int j = 0; j < mac->lc_ordered_list.count; j++) {
+    if (mac->lc_ordered_list.array[j]->lcid == (NR_LogicalChannelIdentity_t)lcid) {
+      nr_lcordered_info_t *removed = mac->lc_ordered_list.array[j];
+      asn_sequence_del(&mac->lc_ordered_list, j, 1);
+      if (!mac->lc_ordered_list.free)
+        free(removed);
+      if (mac->lc_ordered_list.count == 0)
+        asn_sequence_empty(&mac->lc_ordered_list);
+      break;
+    }
+  }
+
+  int bh_idx = nr_mac_find_bh_lc_idx(mac, lcid);
+  if (bh_idx < 0)
+    return -1;
+
+  nr_timer_stop(&mac->scheduling_info.bh_lc_table[bh_idx].sched_info.Bj_timer);
+  memset(&mac->scheduling_info.bh_lc_table[bh_idx], 0, sizeof(mac->scheduling_info.bh_lc_table[bh_idx]));
+  return 0;
 }
 
 static void trigger_regular_bsr(NR_UE_MAC_INST_t *mac, NR_LogicalChannelIdentity_t lcid, bool sr_DelayTimerApplied)
@@ -200,7 +336,9 @@ void update_mac_ul_timers(NR_UE_MAC_INST_t *mac)
       NR_LogicalChannelIdentity_t lcid = lc_info->lcid;
       // if at least one of the logical channels which belong to an LCG contains UL data
       NR_LC_SCHEDULING_INFO *lc_sched_info = get_scheduling_info_from_lcid(mac, lcid);
-      if (lc_sched_info->LCGID != NR_INVALID_LCGID && lc_sched_info->LCID_buffer_remain > 0) {
+      if (lc_sched_info && lc_sched_info->LCGID >= 0
+          && (lc_sched_info->LCGID != NR_INVALID_LCGID || (lcid >= 0 && nr_mac_is_bh_elcid((logical_chan_id_t)lcid)))
+          && lc_sched_info->LCID_buffer_remain > 0) {
         LOG_D(NR_MAC, "Triggering regular BSR after retxBSR timer expired\n");
         trigger_regular_bsr(mac, lcid, lc_info->sr_DelayTimerApplied);
         break;
@@ -217,6 +355,12 @@ void update_mac_ul_timers(NR_UE_MAC_INST_t *mac)
     AssertFatal(!nr_timer_tick(&mac->scheduling_info.lc_sched_info[i].Bj_timer),
                 "Bj timer for LCID %d expired! That should never happen\n",
                 i);
+  for (int i = 0; i < NR_MAX_BH_RLC_CH; i++) {
+    if (mac->scheduling_info.bh_lc_table[i].active)
+      AssertFatal(!nr_timer_tick(&mac->scheduling_info.bh_lc_table[i].sched_info.Bj_timer),
+                  "Bj timer for BH LCID %u expired! That should never happen\n",
+                  mac->scheduling_info.bh_lc_table[i].lcid);
+  }
 
   nr_phr_info_t *phr_info = &mac->scheduling_info.phr_info;
   if (phr_info->is_configured) {
@@ -1445,7 +1589,7 @@ static void nr_update_sr(NR_UE_MAC_INST_t *mac, bool BSRsent)
   for (int idx = 0; idx < mac->lc_ordered_list.count && lc_info == NULL; idx++) {
     nr_lcordered_info_t *lc_info_loop = mac->lc_ordered_list.array[idx];
     NR_LC_SCHEDULING_INFO *lc_sched_info = get_scheduling_info_from_lcid(mac, lc_info_loop->lcid);
-    if (lc_sched_info->LCID_buffer_remain > 0)
+    if (lc_sched_info && lc_sched_info->LCID_buffer_remain > 0)
       lc_info = lc_info_loop;
   }
 
@@ -1511,16 +1655,16 @@ static void nr_update_sr(NR_UE_MAC_INST_t *mac, bool BSRsent)
 
 static void nr_update_rlc_buffers_status(NR_UE_MAC_INST_t *mac, frame_t frameP, slot_t slotP)
 {
-  logical_chan_id_t ch[NR_MAX_NUM_LCID] = {0};
+  logical_chan_id_t ch[NR_MAX_NUM_LCID + NR_MAX_BH_RLC_CH] = {0};
   int n = 0;
-  for (int i = 0; i < mac->lc_ordered_list.count; i++) {
+  for (int i = 0; i < mac->lc_ordered_list.count && n < (int)sizeofArray(ch); i++) {
     nr_lcordered_info_t *lc_info = mac->lc_ordered_list.array[i];
     if (lc_info->rb_suspended)
       continue;
-    ch[n++] = lc_info->lcid;
+    ch[n++] = (logical_chan_id_t)lc_info->lcid;
   }
 
-  mac_rlc_status_resp_t ret[NR_MAX_NUM_LCID] = {0};
+  mac_rlc_status_resp_t ret[NR_MAX_NUM_LCID + NR_MAX_BH_RLC_CH] = {0};
   nr_mac_rlc_status_ind(mac->ue_id, frameP, n, ch, ret);
 
   // TS 38.321 5.4.5: a regular BSR is triggered when UL data becomes available for an LC
@@ -1530,7 +1674,7 @@ static void nr_update_rlc_buffers_status(NR_UE_MAC_INST_t *mac, frame_t frameP, 
   long best_prio_with_data = LONG_MAX; // lowest value = highest priority
   for (int i = 0; i < n; ++i) {
     NR_LC_SCHEDULING_INFO *s = get_scheduling_info_from_lcid(mac, ch[i]);
-    if (s->LCGID == NR_INVALID_LCGID || s->LCID_buffer_remain <= 0)
+    if (!s || s->LCGID < 0 || (s->LCGID == NR_INVALID_LCGID && !nr_mac_is_bh_elcid(ch[i])) || s->LCID_buffer_remain <= 0)
       continue;
     long prio = get_lc_info_from_lcid(mac, ch[i])->priority;
     if (prio < best_prio_with_data)
@@ -1541,12 +1685,20 @@ static void nr_update_rlc_buffers_status(NR_UE_MAC_INST_t *mac, frame_t frameP, 
     const logical_chan_id_t lcid = ch[i];
     const rlc_buffer_occupancy_t b = ret[i].bytes_in_buffer;
     NR_LC_SCHEDULING_INFO *lc_sched_info = get_scheduling_info_from_lcid(mac, lcid);
+    if (!lc_sched_info)
+      continue;
+    if (nr_mac_is_bh_elcid(lcid)) {
+      int bh_idx = nr_mac_find_bh_lc_idx(mac, lcid);
+      if (bh_idx >= 0)
+        mac->scheduling_info.bh_lc_table[bh_idx].rlc_status = ret[i];
+    }
     if (b > 0)
-      LOG_D(NR_MAC, "[UE %d] LCID %d has %d bytes to transmit at sfn %d.%d\n", mac->ue_id, lcid, b, frameP, slotP);
+      LOG_D(NR_MAC, "[UE %d] LCID %u has %d bytes to transmit at sfn %d.%d\n", mac->ue_id, lcid, b, frameP, slotP);
     // ch[] is in priority order, so the first trigger is for the highest priority LC
-    if (!triggered && b > 0 && lc_sched_info->LCID_buffer_remain <= 0 && lc_sched_info->LCGID != NR_INVALID_LCGID) {
+    if (!triggered && b > 0 && lc_sched_info->LCID_buffer_remain <= 0 && lc_sched_info->LCGID >= 0
+        && (lc_sched_info->LCGID != NR_INVALID_LCGID || nr_mac_is_bh_elcid(lcid))) {
       nr_lcordered_info_t *lc_info = get_lc_info_from_lcid(mac, lcid);
-      if (lc_info->priority < best_prio_with_data) {
+      if (lc_info && lc_info->priority < best_prio_with_data) {
         trigger_regular_bsr(mac, lcid, lc_info->sr_DelayTimerApplied);
         triggered = true;
       }
@@ -1555,18 +1707,24 @@ static void nr_update_rlc_buffers_status(NR_UE_MAC_INST_t *mac, frame_t frameP, 
   }
 }
 
-static void nr_update_bsr(NR_UE_MAC_INST_t *mac, uint32_t *LCG_bytes)
+static void nr_update_bsr(NR_UE_MAC_INST_t *mac, uint32_t *LCG_bytes, uint32_t *ext_LCG_bytes)
 {
   for (int i = 0; i < mac->lc_ordered_list.count; i++) {
     nr_lcordered_info_t *lc_info = mac->lc_ordered_list.array[i];
     if (lc_info->rb_suspended)
       continue;
-    int lcid = lc_info->lcid;
+    logical_chan_id_t lcid = (logical_chan_id_t)lc_info->lcid;
     NR_LC_SCHEDULING_INFO *lc_sched_info = get_scheduling_info_from_lcid(mac, lcid);
-    int lcgid = lc_sched_info->LCGID;
+    if (!lc_sched_info)
+      continue;
+    long lcgid = lc_sched_info->LCGID;
     // Update waiting bytes for this LCG
-    if (lcgid != NR_INVALID_LCGID)
+    if (lcgid != NR_INVALID_LCGID && lcgid >= 0 && lcgid < NR_MAX_NUM_LCGID)
       LCG_bytes[lcgid] += lc_sched_info->LCID_buffer_remain;
+    if (mac->scheduling_info.iab_ext_lcg_enabled && ext_LCG_bytes != NULL && lcgid >= 0 && lcgid < NR_MAX_IAB_LCGID) {
+      if (nr_mac_is_bh_elcid(lcid) || lcgid != NR_INVALID_LCGID)
+        ext_LCG_bytes[lcgid] += lc_sched_info->LCID_buffer_remain;
+    }
   }
 }
 
@@ -2062,43 +2220,182 @@ static uint8_t nr_locate_BsrIndexByBufferSize(int size, int value)
   }
 }
 
-void nr_ue_get_sdu_mac_ce_pre(NR_UE_MAC_INST_t *mac,
-                                     frame_t frame,
-                                     slot_t slot,
-                                     uint8_t *ulsch_buffer,
-                                     uint32_t buflen,
-                                     uint32_t *LCG_bytes,
-                                     NR_UE_MAC_CE_INFO *mac_ce_p,
-                                     int tx_power,
-                                     int P_CMAX)
+void nr_ue_trigger_preemptive_bsr(NR_UE_MAC_INST_t *mac, const uint32_t *lcg_bytes, size_t num_lcgs)
+{
+  if (!mac || !lcg_bytes || num_lcgs == 0)
+    return;
+
+  NR_UE_SCHEDULING_INFO *si = &mac->scheduling_info;
+  si->preemptive_bsr_pending = true;
+  if (si->iab_ext_lcg_enabled || num_lcgs > NR_MAX_NUM_LCGID) {
+    memset(si->preemptive_ext_lcg_bitmap, 0, sizeof(si->preemptive_ext_lcg_bitmap));
+    memset(si->preemptive_ext_bs_levels, 0, sizeof(si->preemptive_ext_bs_levels));
+    size_t limit = num_lcgs < NR_MAX_IAB_LCGID ? num_lcgs : NR_MAX_IAB_LCGID;
+    for (size_t lcg = 0; lcg < limit; lcg++) {
+      if (lcg_bytes[lcg] > 0) {
+        si->preemptive_ext_lcg_bitmap[lcg / 8u] |= (uint8_t)(1u << (lcg % 8u));
+        si->preemptive_ext_bs_levels[lcg] = nr_locate_BsrIndexByBufferSize(NR_LONG_BSR_TABLE_SIZE, (int)lcg_bytes[lcg]);
+      }
+    }
+  } else {
+    si->preemptive_lcg_bitmap = 0;
+    memset(si->preemptive_bs_levels, 0, sizeof(si->preemptive_bs_levels));
+    for (size_t lcg = 0; lcg < num_lcgs && lcg < NR_MAX_NUM_LCGID; lcg++) {
+      if (lcg_bytes[lcg] > 0) {
+        si->preemptive_lcg_bitmap |= (uint8_t)(1u << lcg);
+        si->preemptive_bs_levels[lcg] = nr_locate_BsrIndexByBufferSize(NR_LONG_BSR_TABLE_SIZE, (int)lcg_bytes[lcg]);
+      }
+    }
+  }
+}
+
+int nr_ue_trigger_desired_guard_symbols(NR_UE_MAC_INST_t *mac, uint8_t serving_cell_id, uint8_t scs, const uint8_t nmb_gs[8])
+{
+  if (!mac || !nmb_gs || serving_cell_id > 31u || scs > 3u)
+    return -1;
+  for (int i = 0; i < 8; i++) {
+    if (nmb_gs[i] > 4u)
+      return -1;
+  }
+  mac->scheduling_info.desired_guard_symbols.serving_cell_id = serving_cell_id;
+  mac->scheduling_info.desired_guard_symbols.scs = scs;
+  memcpy(mac->scheduling_info.desired_guard_symbols.nmb_gs, nmb_gs, 8);
+  mac->scheduling_info.desired_guard_symbols_pending = true;
+  return 0;
+}
+
+int nr_ue_pack_preemptive_bsr_subpdu(uint8_t *out,
+                                     size_t out_cap,
+                                     bool is_ext_256,
+                                     const uint8_t *lcg_bitmap,
+                                     const uint8_t *bs_levels)
+{
+  if (!out || !lcg_bitmap || !bs_levels)
+    return -1;
+  uint8_t ce_buf[300];
+  int ce_len = 0;
+  uint8_t elcid = 0;
+  if (is_ext_256) {
+    ce_len = nr_mac_pack_ext_long_bsr_ce(ce_buf, sizeof(ce_buf), lcg_bitmap, bs_levels);
+    elcid = UL_SCH_ELCID_EXT_PREEMPTIVE_BSR;
+  } else {
+    ce_len = nr_mac_pack_preemptive_bsr_ce(ce_buf, sizeof(ce_buf), lcg_bitmap[0], bs_levels);
+    elcid = UL_SCH_ELCID_PREEMPTIVE_BSR;
+  }
+  if (ce_len <= 0)
+    return -1;
+  const size_t hdr_len = (ce_len <= 255) ? 3u : 4u;
+  if (out_cap < hdr_len + (size_t)ce_len)
+    return -1;
+  int h = nr_mac_pack_elcid1_var_subheader(out, elcid, (uint16_t)ce_len);
+  if (h < 0)
+    return -1;
+  memcpy(out + h, ce_buf, (size_t)ce_len);
+  return h + ce_len;
+}
+
+int nr_ue_pack_ext_long_bsr_subpdu(uint8_t *out,
+                                   size_t out_cap,
+                                   bool truncated,
+                                   const uint8_t lcg_bitmap[32],
+                                   const uint8_t bs_levels[NR_MAX_IAB_LCGID])
+{
+  if (!out || !lcg_bitmap || !bs_levels)
+    return -1;
+  uint8_t ce_buf[300];
+  int ce_len = nr_mac_pack_ext_long_bsr_ce(ce_buf, sizeof(ce_buf), lcg_bitmap, bs_levels);
+  if (ce_len <= 0)
+    return -1;
+  const size_t hdr_len = (ce_len <= 255) ? 3u : 4u;
+  if (out_cap < hdr_len + (size_t)ce_len)
+    return -1;
+  const uint8_t elcid = truncated ? UL_SCH_ELCID_EXT_LONG_TRUNC_BSR : UL_SCH_ELCID_EXT_LONG_BSR;
+  int h = nr_mac_pack_elcid1_var_subheader(out, elcid, (uint16_t)ce_len);
+  if (h < 0)
+    return -1;
+  memcpy(out + h, ce_buf, (size_t)ce_len);
+  return h + ce_len;
+}
+
+int nr_ue_pack_desired_guard_symbols_subpdu(uint8_t *out,
+                                            size_t out_cap,
+                                            uint8_t serving_cell_id,
+                                            uint8_t scs,
+                                            const uint8_t nmb_gs[8])
+{
+  if (!out || !nmb_gs || out_cap < 6u)
+    return -1;
+  if (nr_mac_pack_elcid1_fixed_subheader(out, UL_SCH_ELCID_DESIRED_GUARD_SYMBOLS) != 2)
+    return -1;
+  if (nr_mac_pack_guard_symbols_ce(out + 2, serving_cell_id, scs, nmb_gs) != 4)
+    return -1;
+  return 6;
+}
+
+void nr_ue_get_sdu_mac_ce_pre_ext(NR_UE_MAC_INST_t *mac,
+                                  frame_t frame,
+                                  slot_t slot,
+                                  uint8_t *ulsch_buffer,
+                                  uint32_t buflen,
+                                  uint32_t *LCG_bytes,
+                                  const uint32_t *ext_LCG_bytes,
+                                  NR_UE_MAC_CE_INFO *mac_ce_p,
+                                  int tx_power,
+                                  int P_CMAX)
 {
   // Preparing the MAC CEs sub-PDUs and get the total size
   *mac_ce_p = (NR_UE_MAC_CE_INFO){.pdu_end = ulsch_buffer + buflen, .cur_ptr = ulsch_buffer};
   memset(mac_ce_p->lcids_data_status, 1, NR_MAX_NUM_LCID);
+  memset(mac_ce_p->bh_lcids_data_status, 1, NR_MAX_BH_RLC_CH);
 
   // Compute BSR Length if Regular or Periodic BSR is triggered
   // If we decide here to send BSR long, we may decide later to use BSR short
   // if there remains less than 1 LCGROUP with data after Tx
   int bsr_len = 0;
   if (mac->scheduling_info.BSR_reporting_active) {
-    // count the active channels
-    int num_lcg_id_with_data = 0;
-    for (int i = 0; i < NR_MAX_NUM_LCGID; i++) {
-      if (LCG_bytes[i])
-        num_lcg_id_with_data++;
+    bool use_ext_lcg = false;
+    int num_ext_lcg_with_data = 0;
+    if (mac->scheduling_info.iab_ext_lcg_enabled && ext_LCG_bytes != NULL) {
+      for (int i = 0; i < NR_MAX_IAB_LCGID; i++) {
+        if (ext_LCG_bytes[i]) {
+          num_ext_lcg_with_data++;
+          if (i >= NR_MAX_NUM_LCGID)
+            use_ext_lcg = true;
+        }
+      }
     }
-    // A Regular or Periodic BSR can only be sent if TBS is sufficient
-    // as transmitting only a BSR is not allowed if UE has data to transmit
-    int size_for_long = num_lcg_id_with_data + sizeof(NR_BSR_LONG) + sizeof(NR_MAC_SUBHEADER_SHORT);
-    int size_for_short = sizeof(NR_BSR_SHORT) + sizeof(NR_MAC_SUBHEADER_FIXED);
-    if (num_lcg_id_with_data > 1 && buflen >= size_for_long)
-      bsr_len = size_for_long;
-    // Deliberate deviation from TS 38.321 5.4.5: with more than one LCG a regular/periodic
-    // BSR should be Long, but if the grant can't hold it we report a Short BSR
-    // (highest priority LCG) instead of nothing
-    else if (buflen >= size_for_short
-             && (num_lcg_id_with_data > 0 || (mac->scheduling_info.BSR_reporting_active & NR_BSR_TRIGGER_PERIODIC)))
-      bsr_len = size_for_short;
+    if (use_ext_lcg) {
+      int payload_sz = 32 + num_ext_lcg_with_data;
+      int hdr_sz = payload_sz <= 255 ? 3 : 4;
+      if ((int)buflen >= hdr_sz + payload_sz)
+        bsr_len = hdr_sz + payload_sz;
+      else if (buflen >= 36u)
+        bsr_len = 36;
+    } else {
+      // count the active channels
+      int num_lcg_id_with_data = 0;
+      for (int i = 0; i < NR_MAX_NUM_LCGID; i++) {
+        if (LCG_bytes[i])
+          num_lcg_id_with_data++;
+      }
+      // A Regular or Periodic BSR can only be sent if TBS is sufficient
+      // as transmitting only a BSR is not allowed if UE has data to transmit
+      int size_for_long = num_lcg_id_with_data + sizeof(NR_BSR_LONG) + sizeof(NR_MAC_SUBHEADER_SHORT);
+      int size_for_short = sizeof(NR_BSR_SHORT) + sizeof(NR_MAC_SUBHEADER_FIXED);
+      if (num_lcg_id_with_data > 1 && buflen >= size_for_long)
+        bsr_len = size_for_long;
+      // Deliberate deviation from TS 38.321 5.4.5: with more than one LCG a regular/periodic
+      // BSR should be Long, but if the grant can't hold it we report a Short BSR
+      // (highest priority LCG) instead of nothing
+      else if (buflen >= size_for_short
+               && (num_lcg_id_with_data > 0 || (mac->scheduling_info.BSR_reporting_active & NR_BSR_TRIGGER_PERIODIC)))
+        bsr_len = size_for_short;
+    }
+  }
+  if (mac->scheduling_info.desired_guard_symbols_pending && buflen >= (uint32_t)(bsr_len + 6)) {
+    mac_ce_p->has_desired_guard_symbols = true;
+    mac_ce_p->desired_guard_symbols = mac->scheduling_info.desired_guard_symbols;
+    bsr_len += 6;
   }
   nr_phr_info_t *phr_info = &mac->scheduling_info.phr_info;
   if (phr_info->is_configured && phr_info->phr_reporting > 0) {
@@ -2111,6 +2408,19 @@ void nr_ue_get_sdu_mac_ce_pre(NR_UE_MAC_INST_t *mac,
     }
   }
   mac_ce_p->end_for_tailer = mac_ce_p->pdu_end - bsr_len - mac_ce_p->phr_len;
+}
+
+void nr_ue_get_sdu_mac_ce_pre(NR_UE_MAC_INST_t *mac,
+                              frame_t frame,
+                              slot_t slot,
+                              uint8_t *ulsch_buffer,
+                              uint32_t buflen,
+                              uint32_t *LCG_bytes,
+                              NR_UE_MAC_CE_INFO *mac_ce_p,
+                              int tx_power,
+                              int P_CMAX)
+{
+  nr_ue_get_sdu_mac_ce_pre_ext(mac, frame, slot, ulsch_buffer, buflen, LCG_bytes, NULL, mac_ce_p, tx_power, P_CMAX);
 }
 
 /*
@@ -2127,23 +2437,24 @@ void nr_ue_get_sdu_mac_ce_pre(NR_UE_MAC_INST_t *mac,
   bsr_l
   bsr_t
 */
-static void nr_ue_get_sdu_mac_ce_post(NR_UE_MAC_INST_t *mac,
-                                      frame_t frame,
-                                      slot_t slot,
-                                      NR_UE_MAC_CE_INFO *mac_ce_p,
-                                      uint32_t *LCG_bytes,
-                                      bool *BSRsent)
+void nr_ue_get_sdu_mac_ce_post(NR_UE_MAC_INST_t *mac,
+                               frame_t frame,
+                               slot_t slot,
+                               NR_UE_MAC_CE_INFO *mac_ce_p,
+                               uint32_t *LCG_bytes,
+                               uint32_t *ext_LCG_bytes,
+                               bool *BSRsent)
 {
   // Compute BSR Values and update Nb LCGID with data after multiplexing
-  int lcg_id_bsr_max = 0;
+  long lcg_id_bsr_max = 0;
   NR_UE_SCHEDULING_INFO *sched_info = &mac->scheduling_info;
   // Search the LCGID within waiting data for the highest priority LC
   for (int i = 0; i < mac->lc_ordered_list.count; i++) {
-    int lcid = mac->lc_ordered_list.array[i]->lcid;
-    NR_LC_SCHEDULING_INFO *sched_info = get_scheduling_info_from_lcid(mac, lcid);
-    if (sched_info->LCID_buffer_remain) {
+    logical_chan_id_t lcid = (logical_chan_id_t)mac->lc_ordered_list.array[i]->lcid;
+    NR_LC_SCHEDULING_INFO *lc_sched = get_scheduling_info_from_lcid(mac, lcid);
+    if (lc_sched && lc_sched->LCID_buffer_remain > 0) {
       // this is the highest priority LC with data to transmit
-      lcg_id_bsr_max = sched_info->LCGID;
+      lcg_id_bsr_max = lc_sched->LCGID;
       break;
     }
   }
@@ -2161,7 +2472,28 @@ static void nr_ue_get_sdu_mac_ce_post(NR_UE_MAC_INST_t *mac,
   */
   uint32_t padding_len = mac_ce_p->pdu_end - mac_ce_p->cur_ptr - mac_ce_p->phr_len;
   AssertFatal(padding_len >= 0, "Error in buffer size compute");
+  if (mac_ce_p->has_desired_guard_symbols) {
+    if (padding_len >= 6u)
+      padding_len -= 6u;
+    else
+      mac_ce_p->has_desired_guard_symbols = false;
+  }
   mac_ce_p->bsr.type_bsr = b_none;
+  mac_ce_p->bsr.has_ext_bsr = false;
+  mac_ce_p->bsr.has_preemptive_bsr = false;
+
+  bool has_ext_lcg_data = false;
+  int num_ext_lcg_with_data = 0;
+  if (sched_info->iab_ext_lcg_enabled && ext_LCG_bytes != NULL) {
+    for (int lcg = 0; lcg < NR_MAX_IAB_LCGID; lcg++) {
+      if (ext_LCG_bytes[lcg] > 0) {
+        num_ext_lcg_with_data++;
+        if (lcg >= NR_MAX_NUM_LCGID)
+          has_ext_lcg_data = true;
+      }
+    }
+  }
+
   int short_bsr_sz = sizeof(NR_BSR_SHORT) + sizeof(NR_MAC_SUBHEADER_FIXED);
   int num_lcg_id_with_data = 0;
   for (int lcg_id = 0; lcg_id < NR_MAX_NUM_LCGID; lcg_id++)
@@ -2169,69 +2501,104 @@ static void nr_ue_get_sdu_mac_ce_post(NR_UE_MAC_INST_t *mac,
   int long_bsr_sz = num_lcg_id_with_data + sizeof(NR_BSR_LONG) + sizeof(NR_MAC_SUBHEADER_SHORT);
   // regular or periodic BSR triggered
   bool regular_or_periodic = sched_info->BSR_reporting_active & (NR_BSR_TRIGGER_REGULAR | NR_BSR_TRIGGER_PERIODIC);
-  bool long_fits = padding_len >= long_bsr_sz;
-  /* Short BSR is reported when:
-     - at most one LCG has data (TS 38.321 5.4.5), or
-     - regular/periodic BSR with more than one LCG, but the grant can't hold the Long BSR.
-       This is a deliberate deviation from the spec (which requires Long), so that the gNB
-       still gets the buffer status of the highest priority LCG. Must stay in sync with _pre. */
-  if (padding_len >= short_bsr_sz && (num_lcg_id_with_data < 2 || (regular_or_periodic && !long_fits))) {
-    mac_ce_p->bsr.type_bsr = b_short;
-    mac_ce_p->bsr.bsr.s.LcgID = lcg_id_bsr_max;
-    mac_ce_p->bsr.bsr.s.Buffer_size =
-        nr_locate_BsrIndexByBufferSize(NR_SHORT_BSR_TABLE_SIZE, LCG_bytes[lcg_id_bsr_max]);
-    LOG_D(NR_MAC,
-          "[UE %d] sfn %d.%d BSR Trigger=0x%x report SHORT BSR with level %d (%d bytes) for LCGID %d\n",
-          mac->ue_id,
-          frame,
-          slot,
-          sched_info->BSR_reporting_active,
-          mac_ce_p->bsr.bsr.s.Buffer_size,
-          LCG_bytes[lcg_id_bsr_max],
-          lcg_id_bsr_max);
-  } else if (long_fits) {
-    /* if the number of padding bits is equal to or larger than the size of the Long BSR plus its subheader,
-       report Long BSR whatever periodic or regular BSR*/
-    mac_ce_p->bsr.type_bsr = b_long;
-    uint8_t *tmp = mac_ce_p->bsr.bsr.lcg_bsr;
-    for (int lcg_id = 0; lcg_id < 8; lcg_id++) {
-      tmp[lcg_id] = nr_locate_BsrIndexByBufferSize(NR_LONG_BSR_TABLE_SIZE, LCG_bytes[lcg_id]);
+  bool long_fits = padding_len >= (uint32_t)long_bsr_sz;
+
+  if (has_ext_lcg_data || (sched_info->iab_ext_lcg_enabled && lcg_id_bsr_max >= NR_MAX_NUM_LCGID)) {
+    int ext_payload_sz = 32 + num_ext_lcg_with_data;
+    int ext_hdr_sz = ext_payload_sz <= 255 ? 3 : 4;
+    if ((int)padding_len >= ext_hdr_sz + ext_payload_sz) {
+      mac_ce_p->bsr.has_ext_bsr = true;
+      mac_ce_p->bsr.ext_bsr_elcid = UL_SCH_ELCID_EXT_LONG_BSR;
+      memset(mac_ce_p->bsr.ext_lcg_bitmap, 0, sizeof(mac_ce_p->bsr.ext_lcg_bitmap));
+      memset(mac_ce_p->bsr.ext_lcg_bsr, 0, sizeof(mac_ce_p->bsr.ext_lcg_bsr));
+      for (int lcg = 0; lcg < NR_MAX_IAB_LCGID; lcg++) {
+        if (ext_LCG_bytes[lcg] > 0) {
+          mac_ce_p->bsr.ext_lcg_bitmap[lcg / 8] |= (uint8_t)(1u << (lcg % 8));
+          mac_ce_p->bsr.ext_lcg_bsr[lcg] = nr_locate_BsrIndexByBufferSize(NR_LONG_BSR_TABLE_SIZE, (int)ext_LCG_bytes[lcg]);
+        }
+      }
+      *BSRsent = true;
+    } else if (padding_len >= 36u && num_ext_lcg_with_data > 0) {
+      mac_ce_p->bsr.has_ext_bsr = true;
+      mac_ce_p->bsr.ext_bsr_elcid = UL_SCH_ELCID_EXT_LONG_TRUNC_BSR;
+      memset(mac_ce_p->bsr.ext_lcg_bitmap, 0, sizeof(mac_ce_p->bsr.ext_lcg_bitmap));
+      memset(mac_ce_p->bsr.ext_lcg_bsr, 0, sizeof(mac_ce_p->bsr.ext_lcg_bsr));
+      uint32_t max_entries = (uint32_t)nr_mac_ext_long_trunc_bsr_max_entries(padding_len);
+      uint32_t count = 0;
+      for (int lcg = 0; lcg < NR_MAX_IAB_LCGID && count < max_entries; lcg++) {
+        if (ext_LCG_bytes[lcg] > 0) {
+          mac_ce_p->bsr.ext_lcg_bitmap[lcg / 8] |= (uint8_t)(1u << (lcg % 8));
+          mac_ce_p->bsr.ext_lcg_bsr[lcg] = nr_locate_BsrIndexByBufferSize(NR_LONG_BSR_TABLE_SIZE, (int)ext_LCG_bytes[lcg]);
+          count++;
+        }
+      }
+      *BSRsent = true;
     }
-    LOG_D(NR_MAC,
-          "[UE %d] sfn %d.%d BSR Trig=0x%x report LONG BSR (level LCGID %d %d %d %d %d %d %d %d)\n",
-          mac->ue_id,
-          frame,
-          slot,
-          sched_info->BSR_reporting_active,
-          tmp[0],
-          tmp[1],
-          tmp[2],
-          tmp[3],
-          tmp[4],
-          tmp[5],
-          tmp[6],
-          tmp[7]);
-  } else if (padding_len == short_bsr_sz) {
-    mac_ce_p->bsr.type_bsr = b_short_trunc;
-    mac_ce_p->bsr.bsr.s.LcgID = lcg_id_bsr_max;
-    mac_ce_p->bsr.bsr.s.Buffer_size =
-        nr_locate_BsrIndexByBufferSize(NR_SHORT_BSR_TABLE_SIZE, LCG_bytes[lcg_id_bsr_max]);
-  } else if (padding_len > sizeof(NR_BSR_LONG) + sizeof(NR_MAC_SUBHEADER_SHORT)) {
-    // needs room for the bitmap, the subheader and at least one LCG entry
-    mac_ce_p->bsr.type_bsr = b_long_trunc;
-    //  Fixme: this should be sorted by (TS 38.321, 5.4.5)
-    // the logical channels having data available for
-    // transmission following a decreasing order of the highest priority logical channel (with or without data
-    // available for transmission) in each of these LCG(s), and in case of equal priority, in increasing order of LCGID
-    uint8_t *tmp = mac_ce_p->bsr.bsr.lcg_bsr;
-    for (int lcg_id = 0; lcg_id < 8; lcg_id++) {
-      tmp[lcg_id] = nr_locate_BsrIndexByBufferSize(NR_LONG_BSR_TABLE_SIZE, LCG_bytes[lcg_id]);
-    }
-  } else
-    LOG_D(NR_MAC, "Can't add any BSR, not enough padding\n");
+  } else {
+    /* Short BSR is reported when:
+       - at most one LCG has data (TS 38.321 5.4.5), or
+       - regular/periodic BSR with more than one LCG, but the grant can't hold the Long BSR.
+         This is a deliberate deviation from the spec (which requires Long), so that the gNB
+         still gets the buffer status of the highest priority LCG. Must stay in sync with _pre. */
+    if (lcg_id_bsr_max >= 0 && lcg_id_bsr_max < NR_MAX_NUM_LCGID && (int)padding_len >= short_bsr_sz
+        && (num_lcg_id_with_data < 2 || (regular_or_periodic && !long_fits))) {
+      mac_ce_p->bsr.type_bsr = b_short;
+      mac_ce_p->bsr.bsr.s.LcgID = (uint8_t)lcg_id_bsr_max;
+      mac_ce_p->bsr.bsr.s.Buffer_size =
+          nr_locate_BsrIndexByBufferSize(NR_SHORT_BSR_TABLE_SIZE, LCG_bytes[lcg_id_bsr_max]);
+      LOG_D(NR_MAC,
+            "[UE %d] sfn %d.%d BSR Trigger=0x%x report SHORT BSR with level %d (%d bytes) for LCGID %ld\n",
+            mac->ue_id,
+            frame,
+            slot,
+            sched_info->BSR_reporting_active,
+            mac_ce_p->bsr.bsr.s.Buffer_size,
+            LCG_bytes[lcg_id_bsr_max],
+            lcg_id_bsr_max);
+    } else if (long_fits) {
+      /* if the number of padding bits is equal to or larger than the size of the Long BSR plus its subheader,
+         report Long BSR whatever periodic or regular BSR*/
+      mac_ce_p->bsr.type_bsr = b_long;
+      uint8_t *tmp = mac_ce_p->bsr.bsr.lcg_bsr;
+      for (int lcg_id = 0; lcg_id < 8; lcg_id++) {
+        tmp[lcg_id] = nr_locate_BsrIndexByBufferSize(NR_LONG_BSR_TABLE_SIZE, LCG_bytes[lcg_id]);
+      }
+      LOG_D(NR_MAC,
+            "[UE %d] sfn %d.%d BSR Trig=0x%x report LONG BSR (level LCGID %d %d %d %d %d %d %d %d)\n",
+            mac->ue_id,
+            frame,
+            slot,
+            sched_info->BSR_reporting_active,
+            tmp[0],
+            tmp[1],
+            tmp[2],
+            tmp[3],
+            tmp[4],
+            tmp[5],
+            tmp[6],
+            tmp[7]);
+    } else if (lcg_id_bsr_max >= 0 && lcg_id_bsr_max < NR_MAX_NUM_LCGID && (int)padding_len == short_bsr_sz) {
+      mac_ce_p->bsr.type_bsr = b_short_trunc;
+      mac_ce_p->bsr.bsr.s.LcgID = (uint8_t)lcg_id_bsr_max;
+      mac_ce_p->bsr.bsr.s.Buffer_size =
+          nr_locate_BsrIndexByBufferSize(NR_SHORT_BSR_TABLE_SIZE, LCG_bytes[lcg_id_bsr_max]);
+    } else if (padding_len > sizeof(NR_BSR_LONG) + sizeof(NR_MAC_SUBHEADER_SHORT)) {
+      // needs room for the bitmap, the subheader and at least one LCG entry
+      mac_ce_p->bsr.type_bsr = b_long_trunc;
+      //  Fixme: this should be sorted by (TS 38.321, 5.4.5)
+      // the logical channels having data available for
+      // transmission following a decreasing order of the highest priority logical channel (with or without data
+      // available for transmission) in each of these LCG(s), and in case of equal priority, in increasing order of LCGID
+      uint8_t *tmp = mac_ce_p->bsr.bsr.lcg_bsr;
+      for (int lcg_id = 0; lcg_id < 8; lcg_id++) {
+        tmp[lcg_id] = nr_locate_BsrIndexByBufferSize(NR_LONG_BSR_TABLE_SIZE, LCG_bytes[lcg_id]);
+      }
+    } else
+      LOG_D(NR_MAC, "Can't add any BSR, not enough padding\n");
+  }
 
   /* Actions when a BSR is sent */
-  if (mac_ce_p->bsr.type_bsr != b_none) {
+  if (mac_ce_p->bsr.type_bsr != b_none || mac_ce_p->bsr.has_ext_bsr) {
     LOG_D(NR_MAC,
           "[UE %d] MAC BSR Sent! buff_len %ld triggering LCID %ld\n",
           mac->ue_id,
@@ -2241,7 +2608,8 @@ static void nr_ue_get_sdu_mac_ce_post(NR_UE_MAC_INST_t *mac,
     // Reset ReTx BSR Timer
     nr_timer_start(&sched_info->retxBSR_Timer);
     // Reset Periodic Timer except when BSR is truncated
-    if (mac_ce_p->bsr.type_bsr != b_long_trunc && mac_ce_p->bsr.type_bsr != b_short_trunc) {
+    if (mac_ce_p->bsr.type_bsr != b_long_trunc && mac_ce_p->bsr.type_bsr != b_short_trunc
+        && (!mac_ce_p->bsr.has_ext_bsr || mac_ce_p->bsr.ext_bsr_elcid != UL_SCH_ELCID_EXT_LONG_TRUNC_BSR)) {
       nr_timer_start(&sched_info->periodicBSR_Timer);
       LOG_D(NR_MAC, "[UE %d] MAC Periodic BSR Timer Reset\n", mac->ue_id);
     }
@@ -2262,73 +2630,120 @@ static void nr_ue_get_sdu_mac_ce_post(NR_UE_MAC_INST_t *mac,
   int size = nr_write_ce_ulsch_pdu(mac_ce_p->cur_ptr, mac_ce_p->phr_len ? &mac_ce_p->phr : NULL, &mac_ce_p->bsr, mac_ce_p->pdu_end);
   LOG_D(NR_MAC, "Added %d bytes of BSR\n", size);
   mac_ce_p->cur_ptr += size;
+
+  if (sched_info->preemptive_bsr_pending && mac_ce_p->pdu_end > mac_ce_p->cur_ptr) {
+    int pbsr_sz = nr_ue_pack_preemptive_bsr_subpdu(
+        mac_ce_p->cur_ptr,
+        (size_t)(mac_ce_p->pdu_end - mac_ce_p->cur_ptr),
+        sched_info->iab_ext_lcg_enabled,
+        sched_info->iab_ext_lcg_enabled ? sched_info->preemptive_ext_lcg_bitmap : &sched_info->preemptive_lcg_bitmap,
+        sched_info->iab_ext_lcg_enabled ? sched_info->preemptive_ext_bs_levels : sched_info->preemptive_bs_levels);
+    if (pbsr_sz > 0) {
+      mac_ce_p->cur_ptr += pbsr_sz;
+      sched_info->preemptive_bsr_pending = false;
+    }
+  }
+
+  if (mac_ce_p->has_desired_guard_symbols && mac_ce_p->pdu_end - mac_ce_p->cur_ptr >= 6) {
+    int gs_sz = nr_ue_pack_desired_guard_symbols_subpdu(mac_ce_p->cur_ptr,
+                                                        (size_t)(mac_ce_p->pdu_end - mac_ce_p->cur_ptr),
+                                                        mac_ce_p->desired_guard_symbols.serving_cell_id,
+                                                        mac_ce_p->desired_guard_symbols.scs,
+                                                        mac_ce_p->desired_guard_symbols.nmb_gs);
+    if (gs_sz > 0) {
+      mac_ce_p->cur_ptr += gs_sz;
+      sched_info->desired_guard_symbols_pending = false;
+    }
+  }
 }
 
 static uint32_t get_count_lcids_same_priority(uint8_t start, uint8_t total_active_lcids, nr_lcordered_info_t *lcid_ordered_array[])
 {
   // count number of logical channels with same priority as curr_lcid
   uint8_t same_priority_count = 0;
-  uint8_t curr_lcid = lcid_ordered_array[start]->lcid;
+  logical_chan_id_t curr_lcid = (logical_chan_id_t)lcid_ordered_array[start]->lcid;
   for (uint8_t index = start; index < total_active_lcids; index++) {
     if (lcid_ordered_array[start]->priority == lcid_ordered_array[index]->priority) {
       same_priority_count++;
     }
   }
-  LOG_D(NR_MAC, "Number of lcids with same priority as that of lcid %d is %d\n", curr_lcid, same_priority_count);
+  LOG_D(NR_MAC, "Number of lcids with same priority as that of lcid %u is %d\n", curr_lcid, same_priority_count);
   return same_priority_count;
 }
 
 static long get_num_bytes_to_reqlc(NR_UE_MAC_INST_t *mac,
                                    uint8_t same_priority_count,
-                                   uint8_t lc_num,
+                                   logical_chan_id_t lc_num,
                                    uint32_t buflen_remain_ep,
                                    int32_t buflen_remain,
                                    uint8_t round_id,
                                    uint32_t *bytes_read_fromlc,
+                                   uint32_t *bh_bytes_read_fromlc,
                                    long *target)
 {
   /* Calculates the number of bytes the logical channel should request from the correcponding RLC buffer*/
   nr_lcordered_info_t *lc_info = get_lc_info_from_lcid(mac, lc_num);
-  AssertFatal(lc_info, "Couldn't find logical channel with LCID %d\n", lc_num);
+  AssertFatal(lc_info, "Couldn't find logical channel with LCID %u\n", lc_num);
   const uint32_t pbr = lc_info->pbr;
   NR_LC_SCHEDULING_INFO *sched_info = get_scheduling_info_from_lcid(mac, lc_num);
+  AssertFatal(sched_info, "Couldn't find scheduling info with LCID %u\n", lc_num);
   int32_t lcid_remain_buffer = sched_info->LCID_buffer_remain;
   *target = (same_priority_count > 1) ? min(buflen_remain_ep, pbr) : pbr;
+
+  if (buflen_remain <= 0 || lcid_remain_buffer <= 0) {
+    return 0;
+  }
+
+  const uint32_t *bytes_ptr = nr_mac_get_lc_bytes_tot_ptr(bytes_read_fromlc, bh_bytes_read_fromlc, mac, lc_num);
+  const uint32_t bytes_already_read = bytes_ptr ? *bytes_ptr : 0u;
 
   long num_remaining_bytes = 0;
   long num_bytes_requested = 0;
   if (round_id == 0) { // initial round
-    uint32_t pdu_remain = (same_priority_count > 1) ? buflen_remain_ep : buflen_remain;
-    num_bytes_requested = (pdu_remain < pbr) ? min(pdu_remain, lcid_remain_buffer) : min(pbr, lcid_remain_buffer);
-    num_remaining_bytes = *target - bytes_read_fromlc[lc_num - 1];
+    uint32_t pdu_remain =
+        (same_priority_count > 1) ? min(buflen_remain_ep, (uint32_t)buflen_remain) : (uint32_t)buflen_remain;
+    num_bytes_requested =
+        (pdu_remain < pbr) ? min(pdu_remain, (uint32_t)lcid_remain_buffer) : min(pbr, (uint32_t)lcid_remain_buffer);
+    num_remaining_bytes = *target - (long)bytes_already_read;
+    if (num_remaining_bytes < 0)
+      num_remaining_bytes = 0;
     num_bytes_requested = min(num_bytes_requested, num_remaining_bytes);
   } else { // from first round
     if (same_priority_count > 1) {
-      num_bytes_requested = min(buflen_remain_ep, lcid_remain_buffer);
-      num_remaining_bytes = buflen_remain_ep - bytes_read_fromlc[lc_num - 1];
+      uint32_t pdu_remain = min(buflen_remain_ep, (uint32_t)buflen_remain);
+      num_bytes_requested = min(pdu_remain, (uint32_t)lcid_remain_buffer);
+      num_remaining_bytes = (long)buflen_remain_ep - (long)bytes_already_read;
+      if (num_remaining_bytes < 0)
+        num_remaining_bytes = 0;
       num_bytes_requested = min(num_bytes_requested, num_remaining_bytes);
     } else {
-      num_bytes_requested = min(buflen_remain, lcid_remain_buffer);
+      num_bytes_requested = min((uint32_t)buflen_remain, (uint32_t)lcid_remain_buffer);
     }
   }
+  if (num_bytes_requested > buflen_remain)
+    num_bytes_requested = buflen_remain;
+  if (num_bytes_requested < 0)
+    num_bytes_requested = 0;
   AssertFatal(num_remaining_bytes >= 0 && num_bytes_requested <= buflen_remain,
               "the total number of bytes allocated until target length is greater than expected: num_bytes_requested %ld, "
               "buflen_remain %d\n",
               num_bytes_requested,
               buflen_remain);
-  LOG_D(NR_MAC, "number of bytes requested for lcid %d is %li\n", lc_num, num_bytes_requested);
+  LOG_D(NR_MAC, "number of bytes requested for lcid %u is %li\n", lc_num, num_bytes_requested);
 
   return num_bytes_requested;
 }
 
-static bool get_dataavailability_buffers(uint8_t total_active_lcids,
+static bool get_dataavailability_buffers(const NR_UE_MAC_INST_t *mac,
+                                         uint8_t total_active_lcids,
                                          nr_lcordered_info_t *lcid_ordered_array[],
-                                         bool *data_status_lcbuffers)
+                                         NR_UE_MAC_CE_INFO *mac_ce_p)
 {
   // check whether there is any data in the rlc buffer corresponding to active lcs
   for (uint8_t id = 0; id < total_active_lcids; id++) {
-    int lcid = lcid_ordered_array[id]->lcid;
-    if (data_status_lcbuffers[lcid_buffer_index(lcid)]) {
+    logical_chan_id_t lcid = (logical_chan_id_t)lcid_ordered_array[id]->lcid;
+    bool *st = nr_mac_get_lc_data_status_ptr(mac_ce_p, mac, lcid);
+    if (st && *st) {
       return true;
     }
   }
@@ -2345,11 +2760,11 @@ static uint select_logical_channels(NR_UE_MAC_INST_t *mac, nr_lcordered_info_t *
     nr_lcordered_info_t *lc_info = mac->lc_ordered_list.array[i];
     if (lc_info->rb_suspended)
       continue;
-    int lcid = lc_info->lcid;
+    logical_chan_id_t lcid = (logical_chan_id_t)lc_info->lcid;
     NR_LC_SCHEDULING_INFO *sched_info = get_scheduling_info_from_lcid(mac, lcid);
-    if (sched_info->Bj > 0) {
+    if (sched_info && sched_info->Bj > 0) {
       active_lcids[nb++] = lc_info;
-      LOG_D(NR_MAC, "The available lcid is %d with total active channels count = %d\n", lcid, nb);
+      LOG_D(NR_MAC, "The available lcid is %u with total active channels count = %d\n", lcid, nb);
     }
   }
   return nb;
@@ -2358,20 +2773,24 @@ static uint select_logical_channels(NR_UE_MAC_INST_t *mac, nr_lcordered_info_t *
 static bool fill_mac_sdu(NR_UE_MAC_INST_t *mac,
                          frame_t frame,
                          slot_t slot,
-                         int lcid,
+                         logical_chan_id_t lcid,
                          uint count_same_priority_lcids,
                          uint32_t buflen_ep,
                          uint32_t *lcids_bytes_tot,
+                         uint32_t *bh_lcids_bytes_tot,
                          NR_UE_MAC_CE_INFO *mac_ce_p,
                          uint *num_lcids_same_priority,
-                         uint32_t *LCG_bytes)
+                         uint32_t *LCG_bytes,
+                         uint32_t *ext_LCG_bytes)
 {
   /* prepare the MAC sdu */
   NR_LC_SCHEDULING_INFO *sched_info = get_scheduling_info_from_lcid(mac, lcid);
+  if (!sched_info)
+    return false;
   int32_t lcid_remain_buffer = sched_info->LCID_buffer_remain;
   uint usable = mac_ce_p->end_for_tailer - mac_ce_p->cur_ptr;
   LOG_D(NR_MAC,
-        "[UE %d] [%d.%d] lcp round = %d, remaining mac pdu length before BSR = %d, lcid buffer remaining = %d, lcid = %d \n",
+        "[UE %d] [%d.%d] lcp round = %d, remaining mac pdu length before BSR = %d, lcid buffer remaining = %d, lcid = %u \n",
         mac->ue_id,
         frame,
         slot,
@@ -2380,28 +2799,45 @@ static bool fill_mac_sdu(NR_UE_MAC_INST_t *mac,
         lcid_remain_buffer,
         lcid);
 
-  if (is_lcid_suspended(mac, lcid))
+  if (is_lcid_suspended(mac, (int)lcid))
     return false;
-  if (mac_ce_p->end_for_tailer - mac_ce_p->cur_ptr < sizeof(NR_MAC_SUBHEADER_LONG))
+
+  const bool is_bh = nr_mac_is_bh_elcid(lcid);
+  const uint min_needed = is_bh ? 5u : (uint)sizeof(NR_MAC_SUBHEADER_LONG);
+  if (usable < min_needed) {
     // We can't add one byte after the header
+    bool *st = nr_mac_get_lc_data_status_ptr(mac_ce_p, mac, lcid);
+    if (st)
+      *st = false;
+    if (*num_lcids_same_priority > 0)
+      (*num_lcids_same_priority)--;
     return false;
+  }
 
   // Pointer used to build the MAC sub-PDU headers in the ULSCH buffer for each SDU
   NR_MAC_SUBHEADER_LONG *header = (NR_MAC_SUBHEADER_LONG *)mac_ce_p->cur_ptr;
 
   // number of bytes requested from RLC for each LCID
   long target = 0;
-  // NR_MAC_SUBHEADER_SHORT can handle up to 256 bytes message
-  int header_sz = usable < 256 ? sizeof(NR_MAC_SUBHEADER_SHORT) : sizeof(NR_MAC_SUBHEADER_LONG);
+  // NR_MAC_SUBHEADER_SHORT / 4-oct BH subheader can handle up to 255 bytes SDU
+  int header_sz = is_bh ? (usable < 260u ? 4 : 5) : (usable < 256u ? (int)sizeof(NR_MAC_SUBHEADER_SHORT) : (int)sizeof(NR_MAC_SUBHEADER_LONG));
   long bytes_requested = get_num_bytes_to_reqlc(mac,
                                                 count_same_priority_lcids,
                                                 lcid,
                                                 buflen_ep,
-                                                usable - header_sz,
+                                                (int32_t)(usable - header_sz),
                                                 mac_ce_p->lcp_allocation_counter,
                                                 lcids_bytes_tot,
+                                                bh_lcids_bytes_tot,
                                                 &target);
-  header_sz = bytes_requested < 256 ? sizeof(NR_MAC_SUBHEADER_SHORT) : sizeof(NR_MAC_SUBHEADER_LONG);
+  if (bytes_requested <= 0) {
+    bool *st = nr_mac_get_lc_data_status_ptr(mac_ce_p, mac, lcid);
+    if (st)
+      *st = false;
+    (*num_lcids_same_priority)--;
+    return false;
+  }
+  header_sz = is_bh ? (bytes_requested < 256 ? 4 : 5) : (bytes_requested < 256 ? (int)sizeof(NR_MAC_SUBHEADER_SHORT) : (int)sizeof(NR_MAC_SUBHEADER_LONG));
 
   uint16_t sdu_length = nr_mac_rlc_data_req(mac->ue_id,
                                             mac->ue_id,
@@ -2411,7 +2847,7 @@ static bool fill_mac_sdu(NR_UE_MAC_INST_t *mac,
                                             (char *)mac_ce_p->cur_ptr + header_sz);
 
   AssertFatal(bytes_requested >= sdu_length,
-              "LCID = 0x%02x RLC has segmented %d bytes but MAC has max %li remaining bytes\n",
+              "LCID = 0x%x RLC has segmented %d bytes but MAC has max %li remaining bytes\n",
               lcid,
               sdu_length,
               bytes_requested);
@@ -2422,18 +2858,18 @@ static bool fill_mac_sdu(NR_UE_MAC_INST_t *mac,
   // second approach can also be followed where Bj is decremented only in the first round but not in the subsequent rounds
   sched_info->Bj -= sdu_length; // TODO avoid Bj to go below 0
   LOG_D(NR_MAC,
-        "decrement Bj of the lcid %d by size of sdu length = %d and new Bj for lcid %d is %d\n",
+        "decrement Bj of the lcid %u by size of sdu length = %d and new Bj for lcid %u is %d\n",
         lcid,
         sdu_length,
         lcid,
         sched_info->Bj);
 
-  int lc_idx = lcid_buffer_index(lcid);
+  bool *data_status_ptr = nr_mac_get_lc_data_status_ptr(mac_ce_p, mac, lcid);
   if (sdu_length > 0) {
     mac_ce_p->num_sdus++;
     LOG_D(NR_MAC,
           "[UE %d] [%d.%d] UL-DXCH -> ULSCH, Generating UL MAC sub-PDU for SDU %d, length %d bytes, RB with LCID "
-          "0x%02x (buflen (TBS) %ld bytes)\n",
+          "0x%x (buflen (TBS) %ld bytes)\n",
           mac->ue_id,
           frame,
           slot,
@@ -2441,7 +2877,14 @@ static bool fill_mac_sdu(NR_UE_MAC_INST_t *mac,
           sdu_length,
           lcid,
           mac_ce_p->end_for_tailer - mac_ce_p->cur_ptr);
-    if (header_sz == sizeof(NR_MAC_SUBHEADER_SHORT)) {
+    if (is_bh) {
+      if (header_sz == 5 && sdu_length < 256u) {
+        memmove(mac_ce_p->cur_ptr + 4, mac_ce_p->cur_ptr + 5, sdu_length);
+        header_sz = 4;
+      }
+      int packed = nr_mac_pack_elcid2_subheader(mac_ce_p->cur_ptr, lcid, sdu_length);
+      AssertFatal(packed == header_sz, "Unexpected 2-oct eLCID subheader length %d != %d\n", packed, header_sz);
+    } else if (header_sz == sizeof(NR_MAC_SUBHEADER_SHORT)) {
       *(NR_MAC_SUBHEADER_SHORT *)header = (NR_MAC_SUBHEADER_SHORT){.R = 0, .F = 0, .LCID = lcid, .L = sdu_length};
     } else {
       *header = (NR_MAC_SUBHEADER_LONG){.R = 0, .F = 1, .LCID = lcid, .L = htons(sdu_length)};
@@ -2452,36 +2895,43 @@ static bool fill_mac_sdu(NR_UE_MAC_INST_t *mac,
     }
     mac_ce_p->cur_ptr += header_sz + sdu_length;
   } else {
-    mac_ce_p->lcids_data_status[lc_idx] = false;
+    if (data_status_ptr)
+      *data_status_ptr = false;
     (*num_lcids_same_priority)--;
-    LOG_D(NR_MAC, "No data to transmit for RB with LCID 0x%02x\n and hence set to false", lcid);
+    LOG_D(NR_MAC, "No data to transmit for RB with LCID 0x%x\n and hence set to false", lcid);
     return false;
   }
 
   // Update Buffer remain and BSR bytes after transmission
   sched_info->LCID_buffer_remain -= sdu_length;
-  LCG_bytes[sched_info->LCGID] -= sdu_length;
-  LOG_D(NR_MAC,
-        "[UE %d] Update BSR [%d.%d] LCG_bytes for LCG%ld = %d\n",
-        mac->ue_id,
-        frame,
-        slot,
-        sched_info->LCGID,
-        LCG_bytes[sched_info->LCGID]);
+  if (sched_info->LCGID >= 0 && sched_info->LCGID < NR_MAX_NUM_LCGID) {
+    LCG_bytes[sched_info->LCGID] =
+        LCG_bytes[sched_info->LCGID] > (uint32_t)sdu_length ? (LCG_bytes[sched_info->LCGID] - sdu_length) : 0u;
+    LOG_D(NR_MAC,
+          "[UE %d] Update BSR [%d.%d] LCG_bytes for LCG%ld = %d\n",
+          mac->ue_id,
+          frame,
+          slot,
+          sched_info->LCGID,
+          LCG_bytes[sched_info->LCGID]);
+  }
+  if (mac->scheduling_info.iab_ext_lcg_enabled && ext_LCG_bytes != NULL && sched_info->LCGID >= 0
+      && sched_info->LCGID < NR_MAX_IAB_LCGID) {
+    ext_LCG_bytes[sched_info->LCGID] =
+        ext_LCG_bytes[sched_info->LCGID] > (uint32_t)sdu_length ? (ext_LCG_bytes[sched_info->LCGID] - sdu_length) : 0u;
+  }
 
   // update number of bytes served from the current lcid
-  lcids_bytes_tot[lc_idx] += (sdu_length + (count_same_priority_lcids > 1 ? 1 : 0) * sizeof(NR_MAC_SUBHEADER_LONG));
-
-  if ((mac_ce_p->lcp_allocation_counter == 0 && lcids_bytes_tot[lc_idx] >= target)
-      || (count_same_priority_lcids > 1
-          && lcids_bytes_tot[lc_idx] >= buflen_ep)) { // only prioritized bit rate should be taken from logical channel in
-    // the first lcp run except when infinity
-    LOG_D(NR_MAC,
-          "Total number bytes read from rlc buffer for lcid %d are %d\n",
-          lcid,
-          lcids_bytes_tot[lc_idx]);
-    (*num_lcids_same_priority)--;
-    return false;
+  uint32_t *bytes_tot_ptr = nr_mac_get_lc_bytes_tot_ptr(lcids_bytes_tot, bh_lcids_bytes_tot, mac, lcid);
+  if (bytes_tot_ptr) {
+    const uint32_t subhdr_acct = is_bh ? 5u : (uint32_t)sizeof(NR_MAC_SUBHEADER_LONG);
+    *bytes_tot_ptr += (sdu_length + (count_same_priority_lcids > 1 ? 1u : 0u) * subhdr_acct);
+    if ((mac_ce_p->lcp_allocation_counter == 0 && *bytes_tot_ptr >= (uint32_t)target)
+        || (count_same_priority_lcids > 1 && *bytes_tot_ptr >= buflen_ep)) {
+      LOG_D(NR_MAC, "Total number bytes read from rlc buffer for lcid %u are %u\n", lcid, *bytes_tot_ptr);
+      (*num_lcids_same_priority)--;
+      return false;
+    }
   }
   return true;
 }
@@ -2515,9 +2965,10 @@ static bool nr_ue_get_sdu(NR_UE_MAC_INST_t *mac,
   // Call BSR procedure as described in Section 5.4.5 in 38.321
   // Check whether BSR is triggered before scheduling ULSCH
   uint32_t LCG_bytes[NR_MAX_NUM_LCGID] = {0};
-  nr_update_bsr(mac, LCG_bytes);
+  uint32_t ext_LCG_bytes[NR_MAX_IAB_LCGID] = {0};
+  nr_update_bsr(mac, LCG_bytes, ext_LCG_bytes);
 
-  nr_ue_get_sdu_mac_ce_pre(mac, frame, slot, ulsch_buffer, buflen, LCG_bytes, &mac_ce_info, tx_power, P_CMAX);
+  nr_ue_get_sdu_mac_ce_pre_ext(mac, frame, slot, ulsch_buffer, buflen, LCG_bytes, ext_LCG_bytes, &mac_ce_info, tx_power, P_CMAX);
 
   LOG_D(NR_MAC,
         "[UE %d] [%d.%d] process UL transport block with size TBS = %d bytes, number of existing LCids %d \n",
@@ -2536,7 +2987,9 @@ static bool nr_ue_get_sdu(NR_UE_MAC_INST_t *mac,
   int avail_lcids_count = select_logical_channels(mac, lcids_bj_pos);
 
   // multiplex in the order of highest priority
+  uint8_t *prev_ptr = NULL;
   do {
+    prev_ptr = mac_ce_info.cur_ptr;
     /*
       go until there is space availabile in the MAC PDU and there is data available in RLC buffers of active logical channels
     */
@@ -2545,6 +2998,7 @@ static bool nr_ue_get_sdu(NR_UE_MAC_INST_t *mac,
 
     // variable used to store the total bytes read from rlc for each lcid
     uint32_t lcids_bytes_tot[NR_MAX_NUM_LCID] = {0};
+    uint32_t bh_lcids_bytes_tot[NR_MAX_BH_RLC_CH] = {0};
 
     for (uint id = 0; id < avail_lcids_count; id++) {
       /*
@@ -2553,11 +3007,11 @@ static bool nr_ue_get_sdu(NR_UE_MAC_INST_t *mac,
   still space availble in the MAC PDU, then from the next run all the remaining data from the higher priority logical channel
   is placed in the MAC PDU before going on to next high priority logical channel
       */
-      int lcid = lcids_bj_pos[id]->lcid;
-      int idx = lcid_buffer_index(lcid);
+      logical_chan_id_t lcid = (logical_chan_id_t)lcids_bj_pos[id]->lcid;
+      bool *data_status = nr_mac_get_lc_data_status_ptr(&mac_ce_info, mac, lcid);
       // skip the logical channel if no data in the buffer initially or the data in the buffer was zero because it was written in to
       // MAC PDU
-      if (!mac_ce_info.lcids_data_status[idx]) {
+      if (!data_status || !*data_status) {
         continue;
       }
 
@@ -2568,7 +3022,7 @@ static bool nr_ue_get_sdu(NR_UE_MAC_INST_t *mac,
 
       int remain = mac_ce_info.end_for_tailer - mac_ce_info.cur_ptr;
       LOG_D(NR_MAC,
-            "[UE %d] [%d.%d] UL-DXCH -> ULSCH, RLC with LCID 0x%02x buflen_remain %d bytes)\n",
+            "[UE %d] [%d.%d] UL-DXCH -> ULSCH, RLC with LCID 0x%x buflen_remain %d bytes)\n",
             mac->ue_id,
             frame,
             slot,
@@ -2576,9 +3030,16 @@ static bool nr_ue_get_sdu(NR_UE_MAC_INST_t *mac,
             remain);
 
       if (num_lcids_same_priority == count_same_priority_lcids) {
-        buflen_ep = remain < count_same_priority_lcids * sizeof(NR_MAC_SUBHEADER_LONG)
-                        ? 0
-                        : (remain - (count_same_priority_lcids * sizeof(NR_MAC_SUBHEADER_LONG))) / count_same_priority_lcids;
+        uint32_t max_subhdr_overhead = 0;
+        for (uint j = id; j < (uint)avail_lcids_count; j++) {
+          if (lcids_bj_pos[j]->priority == lcids_bj_pos[id]->priority) {
+            logical_chan_id_t ep_lcid = (logical_chan_id_t)lcids_bj_pos[j]->lcid;
+            max_subhdr_overhead += nr_mac_is_bh_elcid(ep_lcid) ? 5u : (uint32_t)sizeof(NR_MAC_SUBHEADER_LONG);
+          }
+        }
+        buflen_ep = (remain <= 0 || (uint32_t)remain <= max_subhdr_overhead)
+                        ? 0u
+                        : ((uint32_t)remain - max_subhdr_overhead) / count_same_priority_lcids;
       }
 
       while (mac_ce_info.end_for_tailer - mac_ce_info.cur_ptr > 0) {
@@ -2595,19 +3056,22 @@ static bool nr_ue_get_sdu(NR_UE_MAC_INST_t *mac,
                           count_same_priority_lcids,
                           buflen_ep,
                           lcids_bytes_tot,
+                          bh_lcids_bytes_tot,
                           &mac_ce_info,
                           &num_lcids_same_priority,
-                          LCG_bytes)) {
+                          LCG_bytes,
+                          ext_LCG_bytes)) {
           break;
         }
       }
     }
 
     mac_ce_info.lcp_allocation_counter++;
-  } while (mac_ce_info.end_for_tailer - mac_ce_info.cur_ptr > sizeof(NR_MAC_SUBHEADER_LONG)
-           && get_dataavailability_buffers(avail_lcids_count, lcids_bj_pos, mac_ce_info.lcids_data_status));
+  } while (mac_ce_info.cur_ptr > prev_ptr
+           && mac_ce_info.end_for_tailer - mac_ce_info.cur_ptr > sizeof(NR_MAC_SUBHEADER_LONG)
+           && get_dataavailability_buffers(mac, avail_lcids_count, lcids_bj_pos, &mac_ce_info));
 
-  nr_ue_get_sdu_mac_ce_post(mac, frame, slot, &mac_ce_info, LCG_bytes, BSRsent);
+  nr_ue_get_sdu_mac_ce_post(mac, frame, slot, &mac_ce_info, LCG_bytes, ext_LCG_bytes, BSRsent);
 
   // Compute final offset for padding and fill remainder of ULSCH with 0
   int remain = mac_ce_info.pdu_end - mac_ce_info.cur_ptr;
@@ -2787,11 +3251,13 @@ void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
     LOG_D(NR_MAC, "%4d.%2d Logical Channel Prioritization\n", frame_tx, slot_tx);
     for (int i = 0; i < mac->lc_ordered_list.count; i++) {
       nr_lcordered_info_t *lc_info = mac->lc_ordered_list.array[i];
-      int lcid = lc_info->lcid;
+      logical_chan_id_t lcid = (logical_chan_id_t)lc_info->lcid;
       // max amount of data that can be buffered/accumulated in a logical channel buffer
       uint32_t bucketSize_max = lc_info->bucket_size;
       //  measure Bj increment the value of Bj by product PBR  * T
       NR_LC_SCHEDULING_INFO *sched_info = get_scheduling_info_from_lcid(mac, lcid);
+      if (!sched_info)
+        continue;
       int32_t bj = sched_info->Bj;
       if (lc_info->pbr < UINT_MAX) {
         uint32_t slots_elapsed = nr_timer_elapsed_time(&sched_info->Bj_timer); // slots elapsed since Bj was last incremented

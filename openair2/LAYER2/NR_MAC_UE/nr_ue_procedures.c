@@ -4375,6 +4375,97 @@ static void nr_ue_process_mac_pdu(NR_UE_MAC_INST_t *mac, nr_downlink_indication_
           }
         }
         break;
+      case DL_SCH_LCID_EXT_2_OCT: {
+        uint32_t bh_lcid = 0;
+        uint16_t sdu_len = 0;
+        uint16_t hdr_len = 0;
+        if (nr_mac_unpack_elcid2_subheader(pduP, (size_t)pdu_len, &bh_lcid, &sdu_len, &hdr_len) < 0) {
+          LOG_E(MAC, "EXT_2_OCT: invalid 2-octet eLCID subheader/length (pdu_len %d)\n", pdu_len);
+          done = 1;
+          continue;
+        }
+        mac_subheader_len = hdr_len;
+        mac_len = sdu_len;
+        if (is_lcid_suspended(mac, (int)bh_lcid)) {
+          LOG_W(NR_MAC, "Received PDU for a suspended BH RB, corresponding to LCID %u. Dropping it.\n", bh_lcid);
+          break;
+        }
+        LOG_D(NR_MAC, "%4d.%2d : DLSCH -> BH eLCID %u %u bytes\n", frameP, slot, bh_lcid, mac_len);
+        nr_rlc_data_ind_t ind = {.ch = (logical_chan_id_t)bh_lcid, .buf = pduP + mac_subheader_len, .len = mac_len};
+        if (!add_data_ind(mac->ue_id, data_ind, &num_data_ind, ind))
+          done = 1;
+        break;
+      }
+      case DL_SCH_LCID_EXT_1_OCT: {
+        if (pdu_len < 2) {
+          LOG_E(MAC, "EXT_1_OCT: truncated 1-octet eLCID subheader (pdu_len %d)\n", pdu_len);
+          done = 1;
+          continue;
+        }
+        const uint8_t elcid = pduP[1];
+        switch (elcid) {
+          case DL_SCH_ELCID_TIMING_DELTA: {
+            mac_subheader_len = 2;
+            mac_len = 2;
+            uint16_t t_delta = 0;
+            if (pdu_len < mac_subheader_len + mac_len
+                || nr_mac_unpack_timing_delta_ce(pduP + mac_subheader_len, (size_t)(pdu_len - mac_subheader_len), &t_delta) < 0) {
+              LOG_E(MAC, "Invalid Timing Delta MAC CE (pdu_len %d)\n", pdu_len);
+              done = 1;
+              continue;
+            }
+            mac->iab_t_delta_slots = t_delta;
+            mac->iab_t_delta_valid = true;
+            if (mac->iab_timing_delta_cb)
+              mac->iab_timing_delta_cb(mac->ue_id, t_delta, mac->iab_ce_cb_ctx);
+            LOG_D(NR_MAC, "[UE %d][%d.%d] Received Timing Delta MAC CE T_delta=%u\n", mac->ue_id, frameP, slot, t_delta);
+            break;
+          }
+          case DL_SCH_ELCID_PROVIDED_GUARD_SYMBOLS: {
+            mac_subheader_len = 2;
+            mac_len = 4;
+            nr_mac_iab_guard_symbols_ce_t gs = {0};
+            if (pdu_len < mac_subheader_len + mac_len
+                || nr_mac_unpack_guard_symbols_ce(pduP + mac_subheader_len,
+                                                  (size_t)(pdu_len - mac_subheader_len),
+                                                  &gs.serving_cell_id,
+                                                  &gs.scs,
+                                                  gs.nmb_gs)
+                       < 0) {
+              LOG_E(MAC, "Invalid Provided Guard Symbols MAC CE (pdu_len %d)\n", pdu_len);
+              done = 1;
+              continue;
+            }
+            mac->iab_provided_guard_symbols = gs;
+            mac->iab_provided_guard_symbols_valid = true;
+            if (mac->iab_provided_guard_symbols_cb)
+              mac->iab_provided_guard_symbols_cb(mac->ue_id, &gs, mac->iab_ce_cb_ctx);
+            LOG_D(NR_MAC,
+                  "[UE %d][%d.%d] Received Provided Guard Symbols MAC CE cell=%u scs=%u\n",
+                  mac->ue_id,
+                  frameP,
+                  slot,
+                  gs.serving_cell_id,
+                  gs.scs);
+            break;
+          }
+          case DL_SCH_ELCID_DIFFERENTIAL_KOFFSET: {
+            mac_subheader_len = 2;
+            mac_len = 1;
+            if (pdu_len < mac_subheader_len + mac_len) {
+              LOG_E(MAC, "Truncated Differential Koffset MAC CE (pdu_len %d)\n", pdu_len);
+              done = 1;
+              continue;
+            }
+            break;
+          }
+          default:
+            LOG_W(MAC, "Unsupported DL 1-oct eLCID 0x%02x (stopping MAC PDU parse)\n", elcid);
+            done = 1;
+            continue;
+        }
+        break;
+      }
       case DL_SCH_LCID_PADDING:
         done = 1;
         //  end of MAC PDU, can ignore the rest.
@@ -4504,6 +4595,21 @@ int nr_write_ce_ulsch_pdu(uint8_t *mac_ce, NR_SINGLE_ENTRY_PHR_MAC_CE *power_hea
       break;
     default:
       DevAssert(false);
+  }
+
+  if (bsr->has_ext_bsr && mac_ce < mac_ce_end) {
+    bool is_trunc = (bsr->ext_bsr_elcid == UL_SCH_ELCID_EXT_LONG_TRUNC_BSR);
+    int written = nr_ue_pack_ext_long_bsr_subpdu(
+        mac_ce, (size_t)(mac_ce_end - mac_ce), is_trunc, bsr->ext_lcg_bitmap, bsr->ext_lcg_bsr);
+    if (written > 0)
+      mac_ce += written;
+  }
+
+  if (bsr->has_preemptive_bsr && mac_ce < mac_ce_end) {
+    int written = nr_ue_pack_preemptive_bsr_subpdu(
+        mac_ce, (size_t)(mac_ce_end - mac_ce), false, &bsr->preemptive_lcg_bitmap, bsr->preemptive_bs_levels);
+    if (written > 0)
+      mac_ce += written;
   }
 
   return mac_ce - pdu;

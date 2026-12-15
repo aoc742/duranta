@@ -1,6 +1,7 @@
 add_library(MAC_NR_COMMON
             nr_mac_common.c
             nr_mac_common_tdd.c
+            nr_mac_iab_ce.c
             nr_compute_tbs_common.c
             ue_capability_handler.c
 )

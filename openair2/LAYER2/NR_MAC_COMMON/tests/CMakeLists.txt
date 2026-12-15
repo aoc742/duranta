@@ -16,3 +16,14 @@ target_link_libraries(test_periodic_occasion PRIVATE
 add_dependencies(tests test_periodic_occasion)
 add_test(NAME test_periodic_occasion COMMAND test_periodic_occasion)
 
+add_executable(test_nr_mac_iab_ce test_nr_mac_iab_ce.cpp)
+target_link_libraries(test_nr_mac_iab_ce PRIVATE
+    MAC_NR_COMMON
+    nr_common
+    asn1_nr_rrc_hdrs
+    GTest::gtest
+    minimal_lib
+    m)
+add_dependencies(tests test_nr_mac_iab_ce)
+add_test(NAME test_nr_mac_iab_ce COMMAND test_nr_mac_iab_ce)
+

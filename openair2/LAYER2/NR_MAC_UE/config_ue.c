@@ -1090,6 +1090,7 @@ static void nr_configure_lc_config(NR_UE_MAC_INST_t *mac,
                                    nr_lcid_rb_t rb)
 {
   NR_LC_SCHEDULING_INFO *lc_sched_info = get_scheduling_info_from_lcid(mac, lc_info->lcid);
+  AssertFatal(lc_sched_info != NULL, "Missing scheduling info for LCID %ld\n", lc_info->lcid);
   if (rb.type != NR_LCID_NONE)
     lc_info->rb = rb;
   lc_info->rb_suspended = false;
@@ -1108,7 +1109,13 @@ static void nr_configure_lc_config(NR_UE_MAC_INST_t *mac,
   lc_info->lc_SRMask = ul_parm->logicalChannelSR_Mask;
   lc_info->pbr = nr_get_pbr(ul_parm->prioritisedBitRate);
   // if logicalChannelGroup we release LCGID and set it to invalid
-  lc_sched_info->LCGID = ul_parm->logicalChannelGroup ? *ul_parm->logicalChannelGroup : NR_INVALID_LCGID;
+  if (ul_parm->ext2 && ul_parm->ext2->logicalChannelGroupIAB_Ext_r17)
+    lc_sched_info->LCGID = *ul_parm->ext2->logicalChannelGroupIAB_Ext_r17;
+  else if (ul_parm->logicalChannelGroup)
+    lc_sched_info->LCGID = *ul_parm->logicalChannelGroup;
+  else
+    lc_sched_info->LCGID =
+        (lc_info->lcid >= 0 && nr_mac_is_bh_elcid((logical_chan_id_t)lc_info->lcid)) ? -1 : NR_INVALID_LCGID;
   lc_info->bucket_size = get_lc_bucket_size(ul_parm->prioritisedBitRate, ul_parm->bucketSizeDuration);
   // setup and start Bj timer for this LC
   NR_timer_t *bjt = &lc_sched_info->Bj_timer;
@@ -1148,6 +1155,10 @@ static void configure_logicalChannelBearer(NR_UE_MAC_INST_t *mac,
   if (rlc_torelease_list) {
     for (int i = 0; i < rlc_torelease_list->list.count; i++) {
       long id = *rlc_torelease_list->list.array[i];
+      if (id >= NR_BH_ELCID_BASE) {
+        nr_mac_release_bh_lc(mac, (logical_chan_id_t)id);
+        continue;
+      }
       int j;
       for (j = 0; j < mac->lc_ordered_list.count; j++) {
         if (id == mac->lc_ordered_list.array[j]->lcid)
@@ -1164,7 +1175,9 @@ static void configure_logicalChannelBearer(NR_UE_MAC_INST_t *mac,
     for (int i = 0; i < rlc_toadd_list->list.count; i++) {
       NR_RLC_BearerConfig_t *rlc_bearer = rlc_toadd_list->list.array[i];
       nr_lcid_rb_t rb = configure_lcid_rb(rlc_bearer);
-      int lc_identity = rlc_bearer->logicalChannelIdentity;
+      int lc_identity = (rlc_bearer->ext2 && rlc_bearer->ext2->logicalChannelIdentityExt_r17)
+                            ? (int)*rlc_bearer->ext2->logicalChannelIdentityExt_r17
+                            : (int)rlc_bearer->logicalChannelIdentity;
       NR_LogicalChannelConfig_t *mac_lc_config = rlc_bearer->mac_LogicalChannelConfig;
       int j;
       for (j = 0; j < mac->lc_ordered_list.count; j++) {
@@ -1175,6 +1188,38 @@ static void configure_logicalChannelBearer(NR_UE_MAC_INST_t *mac,
         LOG_D(NR_MAC, "Logical channel %d is already established, Reconfiguring now\n", lc_identity);
         if (mac_lc_config != NULL)
           nr_configure_lc_config(mac, mac->lc_ordered_list.array[j], mac_lc_config, rb);
+        if (lc_identity >= 0 && nr_mac_is_bh_elcid((logical_chan_id_t)lc_identity)) {
+          int bh_idx = nr_mac_find_bh_lc_idx(mac, (logical_chan_id_t)lc_identity);
+          if (bh_idx >= 0) {
+            long new_lcg = mac->scheduling_info.bh_lc_table[bh_idx].sched_info.LCGID;
+            if (new_lcg >= 0 && new_lcg < NR_MAX_IAB_LCGID) {
+              mac->scheduling_info.bh_lc_table[bh_idx].lcg_id = (uint8_t)new_lcg;
+              if (new_lcg >= NR_MAX_NUM_LCGID)
+                mac->scheduling_info.iab_ext_lcg_enabled = true;
+            }
+          }
+        }
+      } else if (lc_identity >= NR_BH_ELCID_BASE && lc_identity <= NR_BH_ELCID_MAX) {
+        long prio = (mac_lc_config && mac_lc_config->ul_SpecificParameters) ? mac_lc_config->ul_SpecificParameters->priority : 1;
+        uint32_t pbr = (mac_lc_config && mac_lc_config->ul_SpecificParameters)
+                           ? nr_get_pbr(mac_lc_config->ul_SpecificParameters->prioritisedBitRate)
+                           : UINT_MAX;
+        uint32_t bsz = (mac_lc_config && mac_lc_config->ul_SpecificParameters)
+                           ? get_lc_bucket_size(mac_lc_config->ul_SpecificParameters->prioritisedBitRate,
+                                                mac_lc_config->ul_SpecificParameters->bucketSizeDuration)
+                           : UINT_MAX;
+        int sr_id = (mac_lc_config && mac_lc_config->ul_SpecificParameters && mac_lc_config->ul_SpecificParameters->schedulingRequestID)
+                        ? (int)*mac_lc_config->ul_SpecificParameters->schedulingRequestID
+                        : -1;
+        uint8_t lcg = 0;
+        if (mac_lc_config && mac_lc_config->ul_SpecificParameters) {
+          if (mac_lc_config->ul_SpecificParameters->ext2
+              && mac_lc_config->ul_SpecificParameters->ext2->logicalChannelGroupIAB_Ext_r17)
+            lcg = (uint8_t)*mac_lc_config->ul_SpecificParameters->ext2->logicalChannelGroupIAB_Ext_r17;
+          else if (mac_lc_config->ul_SpecificParameters->logicalChannelGroup)
+            lcg = (uint8_t)*mac_lc_config->ul_SpecificParameters->logicalChannelGroup;
+        }
+        nr_mac_register_bh_lc(mac, (logical_chan_id_t)lc_identity, (uint16_t)(lc_identity - NR_BH_ELCID_BASE), lcg, prio, pbr, bsz, sr_id);
       } else {
         /* setup of new LCID*/
         nr_lcordered_info_t *lc_info = calloc(1, sizeof(*lc_info));

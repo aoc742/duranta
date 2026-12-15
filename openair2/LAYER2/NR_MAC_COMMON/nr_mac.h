@@ -352,6 +352,8 @@ typedef struct {
 #define DL_SCH_LCID_DCCH                           0x01
 #define DL_SCH_LCID_DCCH1                          0x02
 #define DL_SCH_LCID_DTCH                           0x04
+#define DL_SCH_LCID_EXT_2_OCT                      0x21
+#define DL_SCH_LCID_EXT_1_OCT                      0x22
 #define DL_SCH_LCID_RECOMMENDED_BITRATE            0x2F
 #define DL_SCH_LCID_SP_ZP_CSI_RS_RES_SET_ACT       0x30
 #define DL_SCH_LCID_PUCCH_SPATIAL_RELATION_ACT     0x31
@@ -370,6 +372,10 @@ typedef struct {
 #define DL_SCH_LCID_CON_RES_ID                     0x3E
 #define DL_SCH_LCID_PADDING                        0x3F
 
+#define DL_SCH_ELCID_DIFFERENTIAL_KOFFSET          0xE6
+#define DL_SCH_ELCID_PROVIDED_GUARD_SYMBOLS        0xFE
+#define DL_SCH_ELCID_TIMING_DELTA                  0xFF
+
 #define UL_SCH_LCID_CCCH_64_BITS                   0x00
 #define UL_SCH_LCID_SRB1                           0x01
 #define UL_SCH_LCID_SRB2                           0x02
@@ -377,6 +383,8 @@ typedef struct {
 #define UL_SCH_LCID_DTCH                           0x04
 #define UL_SCH_LCID_EXTENDED_LCID_2_OCT            0x21
 #define UL_SCH_LCID_EXTENDED_LCID_1_OCT            0x22
+#define UL_SCH_LCID_EXT_2_OCT                      0x21
+#define UL_SCH_LCID_EXT_1_OCT                      0x22
 #define UL_SCH_LCID_CCCH_48_BITS_REDCAP            0x23
 #define UL_SCH_LCID_CCCH_64_BITS_REDCAP            0x24
 #define UL_SCH_LCID_TRUNCATED_ENHANCED_BFR         0x2B
@@ -399,6 +407,19 @@ typedef struct {
 #define UL_SCH_LCID_S_BSR                          0x3D
 #define UL_SCH_LCID_L_BSR                          0x3E
 #define UL_SCH_LCID_PADDING                        0x3F
+
+#define UL_SCH_ELCID_EXT_SHORT_TRUNC_BSR           0xF5
+#define UL_SCH_ELCID_EXT_LONG_TRUNC_BSR            0xF6
+#define UL_SCH_ELCID_EXT_SHORT_BSR                 0xF7
+#define UL_SCH_ELCID_EXT_LONG_BSR                  0xF8
+#define UL_SCH_ELCID_EXT_PREEMPTIVE_BSR            0xF9
+#define UL_SCH_ELCID_DESIRED_GUARD_SYMBOLS         0xFE
+#define UL_SCH_ELCID_PREEMPTIVE_BSR                0xFF
+
+#define NR_BH_ELCID_BASE                           320
+#define NR_BH_ELCID_MAX                            65855
+#define NR_MAX_IAB_LCGID                           256
+#define NR_MAX_BH_RLC_CH                           64
 
 #define NR_MAX_NUM_LCGID              8
 

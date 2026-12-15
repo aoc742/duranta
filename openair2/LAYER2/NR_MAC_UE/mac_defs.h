@@ -25,6 +25,7 @@
 /* MAC */
 #include "LAYER2/NR_MAC_COMMON/nr_mac.h"
 #include "LAYER2/NR_MAC_COMMON/nr_mac_common.h"
+#include "LAYER2/NR_MAC_COMMON/nr_mac_iab_ce.h"
 #include "LAYER2/NR_MAC_COMMON/ue_capability_handler.h"
 #include "mac_defs_sl.h"
 
@@ -238,10 +239,29 @@ typedef struct {
   bool was_mac_reset;
 } nr_phr_info_t;
 
+typedef struct {
+  bool active;
+  logical_chan_id_t lcid; /* 320..65855 (or 1..32) */
+  uint16_t bh_rlc_ch_id;
+  uint8_t lcg_id;         /* 0..255 */
+  NR_LC_SCHEDULING_INFO sched_info;
+  mac_rlc_status_resp_t rlc_status;
+} nr_bh_lc_entry_t;
+
 // LTE structure, might need to be adapted for NR
 typedef struct {
   // lcs scheduling info
   NR_LC_SCHEDULING_INFO lc_sched_info[NR_MAX_NUM_LCID];
+  // BH-RLC backhaul logical channel side-table (320..65855)
+  nr_bh_lc_entry_t bh_lc_table[NR_MAX_BH_RLC_CH];
+  bool iab_ext_lcg_enabled;
+  bool preemptive_bsr_pending;
+  uint8_t preemptive_lcg_bitmap;
+  uint8_t preemptive_bs_levels[NR_MAX_NUM_LCGID];
+  uint8_t preemptive_ext_lcg_bitmap[32];
+  uint8_t preemptive_ext_bs_levels[NR_MAX_IAB_LCGID];
+  bool desired_guard_symbols_pending;
+  nr_mac_iab_guard_symbols_ce_t desired_guard_symbols;
   // SR INFO
   nr_sr_info_t sr_info[NR_MAX_SR_ID];
   /// BSR report flag management
@@ -924,6 +944,15 @@ typedef struct NR_UE_MAC_INST_s {
     uint32_t dl_frequency;
     uint32_t uplink_frequency;
   } ho_source;
+
+  /* IAB-MT MAC CE state (TS 38.321 §6.1.3.25 / §6.1.3.29) */
+  uint16_t iab_t_delta_slots;
+  bool iab_t_delta_valid;
+  nr_mac_iab_guard_symbols_ce_t iab_provided_guard_symbols;
+  bool iab_provided_guard_symbols_valid;
+  void (*iab_timing_delta_cb)(module_id_t ue_id, uint16_t t_delta, void *ctx);
+  void (*iab_provided_guard_symbols_cb)(module_id_t ue_id, const nr_mac_iab_guard_symbols_ce_t *gs, void *ctx);
+  void *iab_ce_cb_ctx;
 } NR_UE_MAC_INST_t;
 
 static inline int GET_NTN_UE_K_OFFSET(const fapi_nr_ntn_config_t *ntn_ta, int scs)
