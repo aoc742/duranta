@@ -1,0 +1,1005 @@
+/*
+ * SPDX-License-Identifier: LicenseRef-CSSL-1.0
+ */
+
+#include "gtest/gtest.h"
+
+#include <arpa/inet.h>
+#include <atomic>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <mutex>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <vector>
+
+extern "C" {
+#include "common/utils/LOG/log.h"
+#include "nr_bap_entity.h"
+#include "nr_bap_mapping.h"
+#include "nr_bap_pdu.h"
+#include "nr_bap_routing.h"
+#include "nr_bap_tun.h"
+#include "nr_bap_types.h"
+}
+
+namespace {
+
+struct GoldenVector {
+  const char *name;
+  const char *hex;
+};
+
+// Canonical TS 38.340 golden vectors matching docs/iab/test_vectors/bap_pdus.json
+constexpr GoldenVector kGoldenVectors[] = {
+    {"data_zero_addr_zero_path", "800000"},
+    {"data_addr_10_path_3_ipv4_ping", "80280345b8001400010000401100000a3501140a35010b"},
+    {"data_max_addr_max_path", "8fffffdeadbeef"},
+    {"data_reserved_bits_set_rx", "f02803cafe"},
+    {"ctrl_fc_per_bh_rlc_ch_single", "000102001000"},
+    {"ctrl_fc_per_bh_rlc_ch_multi", "000001000000ffffffffff"},
+    {"ctrl_fc_per_routing_id_multi", "080028030002000fffffffffff"},
+    {"ctrl_fc_polling", "10"},
+    {"ctrl_bh_rlf_indication", "18"},
+    {"ctrl_bh_rlf_recovery_indication", "20"},
+    {"ctrl_reserved_type_15", "78aabb"},
+};
+
+constexpr const char *kMalformedVectors[] = {
+    "",
+    "80",
+    "8000",
+    "00",
+    "000102",
+    "08",
+    "080028",
+    "10ff",
+};
+
+std::vector<uint8_t> hex_to_bytes(const char *hex)
+{
+  std::vector<uint8_t> out;
+  const size_t n = strlen(hex);
+  EXPECT_EQ(n % 2u, 0u);
+  for (size_t i = 0; i < n; i += 2) {
+    unsigned int b = 0;
+    EXPECT_EQ(sscanf(hex + i, "%2x", &b), 1);
+    out.push_back(static_cast<uint8_t>(b));
+  }
+  return out;
+}
+
+std::string bytes_to_hex(const uint8_t *data, size_t len)
+{
+  std::string out;
+  char buf[4];
+  for (size_t i = 0; i < len; ++i) {
+    snprintf(buf, sizeof(buf), "%02x", data[i]);
+    out += buf;
+  }
+  return out;
+}
+
+std::vector<uint8_t> make_ipv4_pkt(uint32_t src_be, uint32_t dst_be, uint8_t dscp, uint8_t ecn = 0)
+{
+  std::vector<uint8_t> pkt(20, 0);
+  pkt[0] = 0x45;
+  pkt[1] = static_cast<uint8_t>(((dscp & 0x3Fu) << 2) | (ecn & 0x03u));
+  pkt[2] = 0x00;
+  pkt[3] = 0x14;
+  pkt[5] = 0x01;
+  pkt[8] = 64;
+  pkt[9] = 17;
+  memcpy(&pkt[12], &src_be, 4);
+  memcpy(&pkt[16], &dst_be, 4);
+  return pkt;
+}
+
+std::vector<uint8_t> make_ipv6_pkt(const uint8_t src[16], const uint8_t dst[16], uint8_t dscp, uint32_t flow_label)
+{
+  std::vector<uint8_t> pkt(40, 0);
+  pkt[0] = static_cast<uint8_t>(0x60u | ((dscp >> 2) & 0x0Fu));
+  pkt[1] = static_cast<uint8_t>(((dscp & 0x03u) << 6) | ((flow_label >> 16) & 0x0Fu));
+  pkt[2] = static_cast<uint8_t>((flow_label >> 8) & 0xFFu);
+  pkt[3] = static_cast<uint8_t>(flow_label & 0xFFu);
+  pkt[6] = 17;
+  pkt[7] = 64;
+  memcpy(&pkt[8], src, 16);
+  memcpy(&pkt[24], dst, 16);
+  return pkt;
+}
+
+struct CapturedTxPdu {
+  uint16_t next_hop;
+  uint16_t egress_ch;
+  std::vector<uint8_t> pdu;
+};
+
+struct MockEntityCtx {
+  std::mutex mtx;
+  std::atomic<size_t> tx_count{0};
+  nr_bap_entity_t *ent = nullptr;
+  bool test_reentrancy = false;
+  std::vector<CapturedTxPdu> tx_pdus;
+  std::vector<std::vector<uint8_t>> rx_sdus;
+  std::vector<uint16_t> fc_poll_peers;
+  std::vector<uint16_t> rlf_ind_peers;
+  std::vector<uint16_t> rlf_rec_peers;
+  size_t fc_ch_cb_count = 0;
+  size_t fc_route_cb_count = 0;
+};
+
+int mock_tx_rlc_cb(void *ctx, uint16_t next_hop_bap_addr, uint16_t egress_ch, const uint8_t *pdu, size_t pdu_len)
+{
+  auto *m = static_cast<MockEntityCtx *>(ctx);
+  if (m->test_reentrancy && m->ent != nullptr) {
+    nr_bap_stats_t st;
+    nr_bap_entity_get_stats(m->ent, &st);
+  }
+  CapturedTxPdu cap;
+  cap.next_hop = next_hop_bap_addr;
+  cap.egress_ch = egress_ch;
+  cap.pdu.assign(pdu, pdu + pdu_len);
+  {
+    std::lock_guard<std::mutex> lk(m->mtx);
+    m->tx_pdus.push_back(std::move(cap));
+  }
+  m->tx_count.fetch_add(1, std::memory_order_release);
+  return 0;
+}
+
+void mock_rx_tun_cb(void *ctx, const uint8_t *sdu, size_t sdu_len)
+{
+  auto *m = static_cast<MockEntityCtx *>(ctx);
+  if (m->test_reentrancy && m->ent != nullptr) {
+    nr_bap_stats_t st;
+    nr_bap_entity_get_stats(m->ent, &st);
+  }
+  m->rx_sdus.emplace_back(sdu, sdu + sdu_len);
+}
+
+void mock_on_fc_per_ch(void *ctx, uint16_t, const nr_bap_fc_ch_entry_t *, size_t)
+{
+  auto *m = static_cast<MockEntityCtx *>(ctx);
+  m->fc_ch_cb_count++;
+}
+
+void mock_on_fc_per_route(void *ctx, uint16_t, const nr_bap_fc_route_entry_t *, size_t)
+{
+  auto *m = static_cast<MockEntityCtx *>(ctx);
+  m->fc_route_cb_count++;
+}
+
+void mock_on_fc_polling(void *ctx, uint16_t peer)
+{
+  auto *m = static_cast<MockEntityCtx *>(ctx);
+  m->fc_poll_peers.push_back(peer);
+}
+
+void mock_on_bh_rlf_ind(void *ctx, uint16_t peer)
+{
+  auto *m = static_cast<MockEntityCtx *>(ctx);
+  if (m->test_reentrancy && m->ent != nullptr) {
+    (void)nr_bap_entity_get_bh_rlf_state(m->ent, peer);
+  }
+  m->rlf_ind_peers.push_back(peer);
+}
+
+void mock_on_bh_rlf_recovery(void *ctx, uint16_t peer)
+{
+  auto *m = static_cast<MockEntityCtx *>(ctx);
+  m->rlf_rec_peers.push_back(peer);
+}
+
+const nr_bap_ctrl_event_cbs_t kMockCtrlCbs = {
+    mock_on_fc_per_ch,
+    mock_on_fc_per_route,
+    mock_on_fc_polling,
+    mock_on_bh_rlf_ind,
+    mock_on_bh_rlf_recovery,
+};
+
+nr_bap_entity_config_t make_default_cfg(uint16_t local_addr, nr_bap_node_role_t role)
+{
+  nr_bap_entity_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.local_bap_address = local_addr;
+  cfg.role = role;
+  cfg.bap_ctrl_pdu_ch = 0x0100;
+  cfg.fc_feedback_type = NR_BAP_FC_BOTH;
+  cfg.fc_poll_prohibit_ms = 50;
+  cfg.fc_feedback_period_ms = 0;
+  return cfg;
+}
+
+TEST(nr_bap_pdu, golden_vectors_data_and_ctrl)
+{
+  // 1. data_zero_addr_zero_path
+  {
+    uint8_t hdr_buf[3] = {0};
+    const nr_bap_data_hdr_t hdr = {.routing_id = {0, 0}};
+    ASSERT_EQ(nr_bap_encode_data_hdr(hdr_buf, &hdr), 0);
+    EXPECT_EQ(bytes_to_hex(hdr_buf, 3), kGoldenVectors[0].hex);
+    nr_bap_data_hdr_t dec = {};
+    ASSERT_EQ(nr_bap_decode_data_hdr(hdr_buf, 3, &dec), 0);
+    EXPECT_EQ(dec.routing_id.bap_address, 0u);
+    EXPECT_EQ(dec.routing_id.path_id, 0u);
+  }
+
+  // 2. data_addr_10_path_3_ipv4_ping
+  {
+    const auto expected = hex_to_bytes(kGoldenVectors[1].hex);
+    uint8_t pdu[23] = {0};
+    const nr_bap_data_hdr_t hdr = {.routing_id = {10, 3}};
+    ASSERT_EQ(nr_bap_encode_data_hdr(pdu, &hdr), 0);
+    const auto ipv4 = make_ipv4_pkt(htonl(0x0a350114u), htonl(0x0a35010bu), 46);
+    memcpy(pdu + 3, ipv4.data(), ipv4.size());
+    EXPECT_EQ(bytes_to_hex(pdu, sizeof(pdu)), kGoldenVectors[1].hex);
+
+    nr_bap_data_hdr_t dec = {};
+    ASSERT_EQ(nr_bap_decode_data_hdr(expected.data(), expected.size(), &dec), 0);
+    EXPECT_EQ(dec.routing_id.bap_address, 10u);
+    EXPECT_EQ(dec.routing_id.path_id, 3u);
+  }
+
+  // 3. data_max_addr_max_path
+  {
+    const auto expected = hex_to_bytes(kGoldenVectors[2].hex);
+    uint8_t pdu[7] = {0};
+    const nr_bap_data_hdr_t hdr = {.routing_id = {1023, 1023}};
+    ASSERT_EQ(nr_bap_encode_data_hdr(pdu, &hdr), 0);
+    pdu[3] = 0xde;
+    pdu[4] = 0xad;
+    pdu[5] = 0xbe;
+    pdu[6] = 0xef;
+    EXPECT_EQ(bytes_to_hex(pdu, sizeof(pdu)), kGoldenVectors[2].hex);
+
+    nr_bap_data_hdr_t dec = {};
+    ASSERT_EQ(nr_bap_decode_data_hdr(expected.data(), expected.size(), &dec), 0);
+    EXPECT_EQ(dec.routing_id.bap_address, 1023u);
+    EXPECT_EQ(dec.routing_id.path_id, 1023u);
+  }
+
+  // 4. data_reserved_bits_set_rx
+  {
+    const auto wire = hex_to_bytes(kGoldenVectors[3].hex);
+    EXPECT_EQ(nr_bap_is_data_pdu(wire.data(), wire.size()), 1);
+    nr_bap_data_hdr_t dec = {};
+    ASSERT_EQ(nr_bap_decode_data_hdr(wire.data(), wire.size(), &dec), 0);
+    EXPECT_EQ(dec.routing_id.bap_address, 10u);
+    EXPECT_EQ(dec.routing_id.path_id, 3u);
+    ASSERT_EQ(wire.size(), 5u);
+    EXPECT_EQ(wire[3], 0xcau);
+    EXPECT_EQ(wire[4], 0xfeu);
+  }
+
+  // 5. ctrl_fc_per_bh_rlc_ch_single
+  {
+    nr_bap_ctrl_pdu_t pdu = {};
+    pdu.type = NR_BAP_CTRL_FC_PER_BH_RLC_CH;
+    pdu.num_entries = 1;
+    pdu.ch_entries[0] = {0x0102, 0x001000};
+    uint8_t buf[64];
+    size_t len = 0;
+    ASSERT_EQ(nr_bap_encode_ctrl_pdu(buf, sizeof(buf), &pdu, &len), 0);
+    EXPECT_EQ(bytes_to_hex(buf, len), kGoldenVectors[4].hex);
+
+    nr_bap_ctrl_pdu_t dec = {};
+    ASSERT_EQ(nr_bap_decode_ctrl_pdu(buf, len, &dec), 0);
+    EXPECT_EQ(dec.type, NR_BAP_CTRL_FC_PER_BH_RLC_CH);
+    ASSERT_EQ(dec.num_entries, 1u);
+    EXPECT_EQ(dec.ch_entries[0].ch_id, 0x0102u);
+    EXPECT_EQ(dec.ch_entries[0].avail_buf_size_kb, 4096u);
+  }
+
+  // 6. ctrl_fc_per_bh_rlc_ch_multi
+  {
+    nr_bap_ctrl_pdu_t pdu = {};
+    pdu.type = NR_BAP_CTRL_FC_PER_BH_RLC_CH;
+    pdu.num_entries = 2;
+    pdu.ch_entries[0] = {1, 0};
+    pdu.ch_entries[1] = {65535, 16777215};
+    uint8_t buf[64];
+    size_t len = 0;
+    ASSERT_EQ(nr_bap_encode_ctrl_pdu(buf, sizeof(buf), &pdu, &len), 0);
+    EXPECT_EQ(bytes_to_hex(buf, len), kGoldenVectors[5].hex);
+
+    nr_bap_ctrl_pdu_t dec = {};
+    ASSERT_EQ(nr_bap_decode_ctrl_pdu(buf, len, &dec), 0);
+    ASSERT_EQ(dec.num_entries, 2u);
+    EXPECT_EQ(dec.ch_entries[0].ch_id, 1u);
+    EXPECT_EQ(dec.ch_entries[0].avail_buf_size_kb, 0u);
+    EXPECT_EQ(dec.ch_entries[1].ch_id, 65535u);
+    EXPECT_EQ(dec.ch_entries[1].avail_buf_size_kb, 16777215u);
+  }
+
+  // 7. ctrl_fc_per_routing_id_multi
+  {
+    nr_bap_ctrl_pdu_t pdu = {};
+    pdu.type = NR_BAP_CTRL_FC_PER_ROUTING_ID;
+    pdu.num_entries = 2;
+    pdu.route_entries[0] = {{10, 3}, 512};
+    pdu.route_entries[1] = {{1023, 1023}, 16777215};
+    uint8_t buf[64];
+    size_t len = 0;
+    ASSERT_EQ(nr_bap_encode_ctrl_pdu(buf, sizeof(buf), &pdu, &len), 0);
+    EXPECT_EQ(bytes_to_hex(buf, len), kGoldenVectors[6].hex);
+
+    // Also verify RX ignores top 4 R bits of routing ID entry per TS 38.340 §6.2.4
+    buf[1] |= 0xF0u;
+    nr_bap_ctrl_pdu_t dec = {};
+    ASSERT_EQ(nr_bap_decode_ctrl_pdu(buf, len, &dec), 0);
+    ASSERT_EQ(dec.num_entries, 2u);
+    EXPECT_EQ(dec.route_entries[0].routing_id.bap_address, 10u);
+    EXPECT_EQ(dec.route_entries[0].routing_id.path_id, 3u);
+    EXPECT_EQ(dec.route_entries[0].avail_buf_size_kb, 512u);
+    EXPECT_EQ(dec.route_entries[1].routing_id.bap_address, 1023u);
+    EXPECT_EQ(dec.route_entries[1].routing_id.path_id, 1023u);
+    EXPECT_EQ(dec.route_entries[1].avail_buf_size_kb, 16777215u);
+  }
+
+  // 8-10. Single-byte Control PDUs
+  const nr_bap_ctrl_pdu_type_t single_types[] = {
+      NR_BAP_CTRL_FC_POLLING,
+      NR_BAP_CTRL_BH_RLF_INDICATION,
+      NR_BAP_CTRL_BH_RLF_RECOVERY_INDICATION,
+  };
+  for (size_t idx = 0; idx < 3; ++idx) {
+    nr_bap_ctrl_pdu_t pdu = {};
+    pdu.type = single_types[idx];
+    uint8_t buf[8];
+    size_t len = 0;
+    ASSERT_EQ(nr_bap_encode_ctrl_pdu(buf, sizeof(buf), &pdu, &len), 0);
+    EXPECT_EQ(len, 1u);
+    EXPECT_EQ(bytes_to_hex(buf, len), kGoldenVectors[7 + idx].hex);
+
+    nr_bap_ctrl_pdu_t dec = {};
+    ASSERT_EQ(nr_bap_decode_ctrl_pdu(buf, len, &dec), 0);
+    EXPECT_EQ(dec.type, single_types[idx]);
+    EXPECT_EQ(dec.num_entries, 0u);
+  }
+
+  // 11. ctrl_reserved_type_15
+  {
+    const auto wire = hex_to_bytes(kGoldenVectors[10].hex);
+    EXPECT_EQ(nr_bap_is_data_pdu(wire.data(), wire.size()), 0);
+    nr_bap_ctrl_pdu_t dec = {};
+    EXPECT_EQ(nr_bap_decode_ctrl_pdu(wire.data(), wire.size(), &dec), 1);
+  }
+
+  // 12. Malformed vectors
+  for (const char *hex : kMalformedVectors) {
+    const auto wire = hex_to_bytes(hex);
+    if (wire.empty()) {
+      EXPECT_EQ(nr_bap_is_data_pdu(wire.data(), wire.size()), -1);
+      nr_bap_data_hdr_t dh = {};
+      EXPECT_LT(nr_bap_decode_data_hdr(wire.data(), wire.size(), &dh), 0);
+      nr_bap_ctrl_pdu_t cp = {};
+      EXPECT_LT(nr_bap_decode_ctrl_pdu(wire.data(), wire.size(), &cp), 0);
+    } else if ((wire[0] & 0x80u) != 0) {
+      nr_bap_data_hdr_t dh = {};
+      EXPECT_LT(nr_bap_decode_data_hdr(wire.data(), wire.size(), &dh), 0);
+    } else {
+      nr_bap_ctrl_pdu_t cp = {};
+      EXPECT_LT(nr_bap_decode_ctrl_pdu(wire.data(), wire.size(), &cp), 0);
+    }
+  }
+}
+
+TEST(nr_bap_pdu, rewrite_and_bounds_checks)
+{
+  uint8_t pdu[5] = {0xf0, 0x28, 0x03, 0xca, 0xfe};
+  const nr_bap_routing_id_t new_id = {512, 777};
+  ASSERT_EQ(nr_bap_rewrite_data_hdr(pdu, sizeof(pdu), &new_id), 0);
+  nr_bap_data_hdr_t dec = {};
+  ASSERT_EQ(nr_bap_decode_data_hdr(pdu, sizeof(pdu), &dec), 0);
+  EXPECT_EQ(dec.routing_id.bap_address, 512u);
+  EXPECT_EQ(dec.routing_id.path_id, 777u);
+  EXPECT_EQ(pdu[0] & 0x70u, 0u);
+  EXPECT_EQ(pdu[3], 0xcau);
+  EXPECT_EQ(pdu[4], 0xfeu);
+
+  uint8_t out3[3];
+  nr_bap_data_hdr_t bad_hdr = {.routing_id = {1024, 0}};
+  EXPECT_LT(nr_bap_encode_data_hdr(out3, &bad_hdr), 0);
+  bad_hdr.routing_id = {0, 1024};
+  EXPECT_LT(nr_bap_encode_data_hdr(out3, &bad_hdr), 0);
+
+  nr_bap_ctrl_pdu_t bad_ctrl = {};
+  bad_ctrl.type = NR_BAP_CTRL_FC_PER_BH_RLC_CH;
+  bad_ctrl.num_entries = 1;
+  bad_ctrl.ch_entries[0] = {1, 0x1000000u};
+  uint8_t cbuf[16];
+  size_t clen = 0;
+  EXPECT_LT(nr_bap_encode_ctrl_pdu(cbuf, sizeof(cbuf), &bad_ctrl, &clen), 0);
+  bad_ctrl.ch_entries[0].avail_buf_size_kb = 100;
+  EXPECT_LT(nr_bap_encode_ctrl_pdu(cbuf, 3, &bad_ctrl, &clen), 0);
+}
+
+TEST(nr_bap_routing, routing_rewrite_reroute_and_loop_prevention)
+{
+  nr_bap_routing_table_t tbl;
+  nr_bap_routing_init(&tbl, 10);
+
+  const nr_bap_routing_id_t r_p1 = {30, 1};
+  const nr_bap_routing_id_t r_p2 = {30, 2};
+  const nr_bap_routing_id_t r_p5 = {30, 5};
+  ASSERT_EQ(nr_bap_routing_add_or_update(&tbl, &r_p1, 20), 0);
+  ASSERT_EQ(nr_bap_routing_add_or_update(&tbl, &r_p2, 21), 0);
+  ASSERT_EQ(nr_bap_routing_add_or_update(&tbl, &r_p5, 22), 0);
+
+  // Local delivery
+  nr_bap_route_action_t act = {};
+  const nr_bap_routing_id_t local_id = {10, 4};
+  nr_bap_routing_resolve_rx(&tbl, &local_id, false, 0, &act);
+  EXPECT_EQ(act.kind, NR_BAP_ROUTE_LOCAL_DELIVERY);
+  EXPECT_FALSE(act.header_rewritten);
+
+  // Exact forward
+  nr_bap_routing_resolve_rx(&tbl, &r_p1, true, 5, &act);
+  EXPECT_EQ(act.kind, NR_BAP_ROUTE_FORWARD);
+  EXPECT_EQ(act.next_hop, 20u);
+  EXPECT_EQ(act.effective_routing_id.path_id, 1u);
+  EXPECT_FALSE(act.header_rewritten);
+
+  // Mark link 20 DOWN -> reroutes to lowest path_id UP (path 2 -> next_hop 21)
+  ASSERT_EQ(nr_bap_routing_set_link_state(&tbl, 20, false), 0);
+  nr_bap_routing_resolve_rx(&tbl, &r_p1, true, 5, &act);
+  EXPECT_EQ(act.kind, NR_BAP_ROUTE_FORWARD);
+  EXPECT_EQ(act.next_hop, 21u);
+  EXPECT_EQ(act.effective_routing_id.path_id, 2u);
+  EXPECT_TRUE(act.header_rewritten);
+  EXPECT_TRUE(act.rerouted);
+
+  // 2-hop loop prevention: if prior_hop == 21, skip next_hop 21 and pick next_hop 22 (path 5)
+  nr_bap_routing_resolve_rx(&tbl, &r_p1, true, 21, &act);
+  EXPECT_EQ(act.kind, NR_BAP_ROUTE_FORWARD);
+  EXPECT_EQ(act.next_hop, 22u);
+  EXPECT_EQ(act.effective_routing_id.path_id, 5u);
+
+  // If next_hop 22 is ALSO down and only UP link is prior_hop 21 -> MUST drop (prevent ping-pong!)
+  ASSERT_EQ(nr_bap_routing_set_link_state(&tbl, 22, false), 0);
+  nr_bap_routing_resolve_rx(&tbl, &r_p1, true, 21, &act);
+  EXPECT_EQ(act.kind, NR_BAP_ROUTE_DROP_NO_ROUTE);
+
+  // Rel-17 header rewriting (§5.2.1.2a)
+  ASSERT_EQ(nr_bap_routing_set_link_state(&tbl, 20, true), 0);
+  const nr_bap_rewrite_entry_t rw = {.ingress = {99, 7}, .egress = {30, 1}, .non_f1_terminating = true, .valid = true};
+  ASSERT_EQ(nr_bap_routing_add_or_update_rewrite(&tbl, &rw), 0);
+  nr_bap_routing_resolve_rx(&tbl, &rw.ingress, false, 0, &act);
+  EXPECT_EQ(act.kind, NR_BAP_ROUTE_FORWARD);
+  EXPECT_EQ(act.next_hop, 20u);
+  EXPECT_EQ(act.effective_routing_id.bap_address, 30u);
+  EXPECT_EQ(act.effective_routing_id.path_id, 1u);
+  EXPECT_TRUE(act.header_rewritten);
+}
+
+TEST(nr_bap_mapping, ipv4_ipv6_dscp_flow_label_and_transit)
+{
+  nr_bap_traffic_map_table_t tmap;
+  nr_bap_traffic_map_init(&tmap);
+
+  const nr_bap_routing_id_t def_id = {1, 0};
+  nr_bap_traffic_map_set_default_ul(&tmap, &def_id, 2, 100);
+
+  // /0 wildcard IPv4 rule (tests zero-shift UB safety)
+  nr_bap_traffic_map_entry_t e0 = {};
+  e0.dst_ip = nr_bap_ip_addr_from_ipv4_be(0, 0);
+  e0.routing_id = {1, 1};
+  e0.next_hop = 2;
+  e0.egress_ch = 101;
+  ASSERT_EQ(nr_bap_traffic_map_add_ip(&tmap, &e0), 0);
+
+  // /24 IPv4 rule for 10.53.1.0/24 without DSCP
+  nr_bap_traffic_map_entry_t e24 = {};
+  e24.dst_ip = nr_bap_ip_addr_from_ipv4_be(htonl(0x0a350100u), 24);
+  e24.routing_id = {1, 2};
+  e24.next_hop = 3;
+  e24.egress_ch = 102;
+  ASSERT_EQ(nr_bap_traffic_map_add_ip(&tmap, &e24), 0);
+
+  // /24 IPv4 rule for 10.53.1.0/24 WITH DSCP 46 (should beat non-DSCP /24)
+  nr_bap_traffic_map_entry_t e24_dscp = e24;
+  e24_dscp.dscp_list[0] = 46;
+  e24_dscp.num_dscp = 1;
+  e24_dscp.routing_id = {1, 3};
+  e24_dscp.egress_ch = 103;
+  ASSERT_EQ(nr_bap_traffic_map_add_ip(&tmap, &e24_dscp), 0);
+
+  // Test IPv4 packet with DSCP 46 and ECN bits 0b11 (must mask ECN out!)
+  const auto pkt_v4 = make_ipv4_pkt(htonl(0x0a350114u), htonl(0x0a35010bu), 46, 0x03);
+  nr_bap_parsed_ip_info_t info = {};
+  nr_bap_parse_ip_packet(pkt_v4.data(), pkt_v4.size(), &info);
+  ASSERT_TRUE(info.valid);
+  EXPECT_FALSE(info.is_ipv6);
+  EXPECT_EQ(info.dscp, 46u);
+
+  nr_bap_map_target_t tgt = {};
+  ASSERT_EQ(nr_bap_traffic_map_lookup_ip(&tmap, &info, &tgt), 0);
+  EXPECT_EQ(tgt.routing_id.path_id, 3u);
+  EXPECT_EQ(tgt.egress_ch, 103u);
+
+  // IPv6 with DSCP 34 + 20-bit Flow Label 0xABCDE
+  const uint8_t v6_src[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1};
+  const uint8_t v6_dst[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 9};
+  nr_bap_traffic_map_entry_t e6 = {};
+  e6.dst_ip = nr_bap_ip_addr_from_ipv6_bytes(v6_dst, 64);
+  e6.dscp_list[0] = 34;
+  e6.num_dscp = 1;
+  e6.has_flow_label = true;
+  e6.ipv6_flow_label = 0xABCDEu;
+  e6.routing_id = {8, 9};
+  e6.next_hop = 4;
+  e6.egress_ch = 200;
+  ASSERT_EQ(nr_bap_traffic_map_add_ip(&tmap, &e6), 0);
+
+  const auto pkt_v6 = make_ipv6_pkt(v6_src, v6_dst, 34, 0xABCDEu);
+  nr_bap_parse_ip_packet(pkt_v6.data(), pkt_v6.size(), &info);
+  ASSERT_TRUE(info.valid);
+  EXPECT_TRUE(info.is_ipv6);
+  EXPECT_EQ(info.dscp, 34u);
+  EXPECT_EQ(info.ipv6_flow_label, 0xABCDEu);
+  ASSERT_EQ(nr_bap_traffic_map_lookup_ip(&tmap, &info, &tgt), 0);
+  EXPECT_EQ(tgt.routing_id.bap_address, 8u);
+  EXPECT_EQ(tgt.egress_ch, 200u);
+
+  // Non-UP traffic mapping with ALL fallback
+  const nr_bap_map_target_t non_up_all = {{5, 1}, 6, 300};
+  ASSERT_EQ(nr_bap_traffic_map_set_non_up(&tmap, NR_BAP_NON_UP_ALL, &non_up_all), 0);
+  ASSERT_EQ(nr_bap_traffic_map_lookup_non_up(&tmap, NR_BAP_NON_UP_F1AP_UE, &tgt), 0);
+  EXPECT_EQ(tgt.egress_ch, 300u);
+
+  // Transit BH-RLC channel mapping specificity: exact -> wildcard ingress -> wildcard prior -> wildcard both
+  nr_bap_transit_map_table_t xmap;
+  nr_bap_transit_map_init(&xmap);
+  const nr_bap_transit_map_entry_t m_wb = {NR_BAP_INVALID_ADDRESS, false, 0, 21, 504, true};
+  const nr_bap_transit_map_entry_t m_wp = {NR_BAP_INVALID_ADDRESS, true, 12, 21, 503, true};
+  const nr_bap_transit_map_entry_t m_wi = {10, false, 0, 21, 502, true};
+  const nr_bap_transit_map_entry_t m_ex = {10, true, 12, 21, 501, true};
+  ASSERT_EQ(nr_bap_transit_map_add_or_update(&xmap, &m_wb), 0);
+  uint16_t ech = 0;
+  ASSERT_EQ(nr_bap_transit_map_lookup(&xmap, true, 10, true, 12, 21, &ech), 0);
+  EXPECT_EQ(ech, 504u);
+  ASSERT_EQ(nr_bap_transit_map_add_or_update(&xmap, &m_wp), 0);
+  ASSERT_EQ(nr_bap_transit_map_lookup(&xmap, true, 10, true, 12, 21, &ech), 0);
+  EXPECT_EQ(ech, 503u);
+  ASSERT_EQ(nr_bap_transit_map_add_or_update(&xmap, &m_wi), 0);
+  ASSERT_EQ(nr_bap_transit_map_lookup(&xmap, true, 10, true, 12, 21, &ech), 0);
+  EXPECT_EQ(ech, 502u);
+  ASSERT_EQ(nr_bap_transit_map_add_or_update(&xmap, &m_ex), 0);
+  ASSERT_EQ(nr_bap_transit_map_lookup(&xmap, true, 10, true, 12, 21, &ech), 0);
+  EXPECT_EQ(ech, 501u);
+}
+
+TEST(nr_bap_entity, flow_control_throttling_and_polling_reply)
+{
+  MockEntityCtx ctx;
+  ctx.test_reentrancy = true;
+  nr_bap_entity_t ent;
+  ctx.ent = &ent;
+
+  const nr_bap_entity_config_t cfg = make_default_cfg(10, NR_BAP_ROLE_IAB_MT);
+  const nr_bap_entity_callbacks_t cbs = {mock_tx_rlc_cb, mock_rx_tun_cb, &kMockCtrlCbs, &ctx};
+  ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+
+  const nr_bap_routing_id_t dst = {1, 0};
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &dst, 20), 0);
+
+  nr_bap_traffic_map_entry_t tm = {};
+  tm.dst_ip = nr_bap_ip_addr_from_ipv4_be(0, 0);
+  tm.routing_id = dst;
+  tm.next_hop = 20;
+  tm.egress_ch = 7;
+  ASSERT_EQ(nr_bap_entity_add_traffic_map_ip(&ent, &tm), 0);
+
+  // Set local buffers so FC polling reply emits both 0x00 and 0x01
+  ASSERT_EQ(nr_bap_entity_set_local_bh_rlc_avail_buf_kb(&ent, 7, 128), 0);
+  ASSERT_EQ(nr_bap_entity_set_local_route_avail_buf_kb(&ent, &dst, 256), 0);
+
+  // RX FC Feedback per BH RLC channel from peer 20 setting avail_kb = 1 KB
+  nr_bap_ctrl_pdu_t fb = {};
+  fb.type = NR_BAP_CTRL_FC_PER_BH_RLC_CH;
+  fb.num_entries = 1;
+  fb.ch_entries[0] = {7, 1};
+  uint8_t wire[32];
+  size_t wlen = 0;
+  ASSERT_EQ(nr_bap_encode_ctrl_pdu(wire, sizeof(wire), &fb, &wlen), 0);
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 20, 0x0100, wire, wlen), 0);
+  EXPECT_EQ(ctx.fc_ch_cb_count, 1u);
+  EXPECT_FALSE(nr_bap_entity_is_tx_throttled(&ent, 20, 7, &dst));
+
+  // First TX SDU succeeds and consumes 1 KB -> avail_kb drops to 0
+  const auto pkt = make_ipv4_pkt(htonl(0x0a350114u), htonl(0x0a35010bu), 0);
+  ASSERT_EQ(nr_bap_entity_handle_tx_sdu(&ent, pkt.data(), pkt.size()), 0);
+  EXPECT_EQ(ctx.tx_pdus.size(), 1u);
+  EXPECT_TRUE(nr_bap_entity_is_tx_throttled(&ent, 20, 7, &dst));
+
+  // Second TX SDU is throttled (-EAGAIN)
+  EXPECT_EQ(nr_bap_entity_handle_tx_sdu(&ent, pkt.data(), pkt.size()), -EAGAIN);
+  EXPECT_EQ(ctx.tx_pdus.size(), 1u);
+
+  // RX FC Polling (0x10) triggers auto-reply of 2 FC feedback PDUs (0x00 + 0x01)
+  nr_bap_entity_on_timer_tick_ms(&ent, 100);
+  const uint8_t poll_wire = 0x10u;
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 20, 0x0100, &poll_wire, 1), 0);
+  EXPECT_EQ(ctx.fc_poll_peers.size(), 1u);
+  ASSERT_EQ(ctx.tx_pdus.size(), 3u);
+
+  // Poll within prohibit window (120ms - 100ms < 50ms) MUST NOT emit reply
+  nr_bap_entity_on_timer_tick_ms(&ent, 120);
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 20, 0x0100, &poll_wire, 1), 0);
+  EXPECT_EQ(ctx.tx_pdus.size(), 3u);
+
+  // Poll after prohibit window (160ms - 100ms >= 50ms) emits again
+  nr_bap_entity_on_timer_tick_ms(&ent, 160);
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 20, 0x0100, &poll_wire, 1), 0);
+  EXPECT_EQ(ctx.tx_pdus.size(), 5u);
+
+  nr_bap_stats_t stats = {};
+  nr_bap_entity_get_stats(&ent, &stats);
+  EXPECT_EQ(stats.fc_throttled_pdus, 1u);
+  EXPECT_EQ(stats.tx_ctrl_pdus, 4u);
+
+  nr_bap_entity_destroy(&ent);
+}
+
+TEST(nr_bap_entity, transit_reroute_and_bh_rlf_propagation)
+{
+  MockEntityCtx ctx;
+  nr_bap_entity_t ent;
+  const nr_bap_entity_config_t cfg = make_default_cfg(10, NR_BAP_ROLE_IAB_DU);
+  const nr_bap_entity_callbacks_t cbs = {mock_tx_rlc_cb, mock_rx_tun_cb, &kMockCtrlCbs, &ctx};
+  ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+
+  ASSERT_EQ(nr_bap_entity_add_child_peer(&ent, 50), 0);
+  ASSERT_EQ(nr_bap_entity_add_child_peer(&ent, 51), 0);
+
+  const nr_bap_routing_id_t p1 = {1, 1};
+  const nr_bap_routing_id_t p2 = {1, 2};
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &p1, 20), 0);
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &p2, 21), 0);
+
+  const nr_bap_transit_map_entry_t m20 = {50, true, 10, 20, 200, true};
+  const nr_bap_transit_map_entry_t m21 = {50, true, 10, 21, 201, true};
+  ASSERT_EQ(nr_bap_entity_add_transit_map(&ent, &m20), 0);
+  ASSERT_EQ(nr_bap_entity_add_transit_map(&ent, &m21), 0);
+
+  // RX BH RLF Indication (0x18) from parent 20 while parent 21 is STILL UP:
+  // Link 20 goes down, NO child propagation yet because alt UP link 21 remains!
+  const uint8_t rlf_ind = 0x18u;
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 20, 0x0100, &rlf_ind, 1), 0);
+  EXPECT_EQ(nr_bap_entity_get_bh_rlf_state(&ent, 20), NR_BAP_BH_RLF_DETECTED);
+  EXPECT_EQ(ctx.tx_pdus.size(), 0u);
+
+  // Transit packet addressed to (1, 1) from child 50 ch 10 MUST fast-reroute to next_hop 21, path_id 2, egress_ch 201!
+  uint8_t transit_pdu[7] = {0};
+  const nr_bap_data_hdr_t thdr = {.routing_id = p1};
+  ASSERT_EQ(nr_bap_encode_data_hdr(transit_pdu, &thdr), 0);
+  transit_pdu[3] = 0x11;
+  transit_pdu[4] = 0x22;
+  transit_pdu[5] = 0x33;
+  transit_pdu[6] = 0x44;
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 50, 10, transit_pdu, sizeof(transit_pdu)), 0);
+  ASSERT_EQ(ctx.tx_pdus.size(), 1u);
+  EXPECT_EQ(ctx.tx_pdus[0].next_hop, 21u);
+  EXPECT_EQ(ctx.tx_pdus[0].egress_ch, 201u);
+  nr_bap_data_hdr_t fwd_hdr = {};
+  ASSERT_EQ(nr_bap_decode_data_hdr(ctx.tx_pdus[0].pdu.data(), ctx.tx_pdus[0].pdu.size(), &fwd_hdr), 0);
+  EXPECT_EQ(fwd_hdr.routing_id.path_id, 2u);
+
+  // RX BH RLF Indication (0x18) from remaining parent 21 -> now NO UP link remains -> propagates 0x18 to children 50, 51
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 21, 0x0100, &rlf_ind, 1), 0);
+  ASSERT_EQ(ctx.tx_pdus.size(), 3u);
+  EXPECT_EQ(ctx.tx_pdus[1].pdu[0], 0x18u);
+  EXPECT_EQ(ctx.tx_pdus[2].pdu[0], 0x18u);
+
+  // RX BH RLF Recovery (0x20) from parent 21 -> recovers and propagates 0x20 to children 50, 51
+  const uint8_t rlf_rec = 0x20u;
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 21, 0x0100, &rlf_rec, 1), 0);
+  EXPECT_EQ(nr_bap_entity_get_bh_rlf_state(&ent, 21), NR_BAP_BH_RLF_NORMAL);
+  ASSERT_EQ(ctx.tx_pdus.size(), 5u);
+  EXPECT_EQ(ctx.tx_pdus[3].pdu[0], 0x20u);
+  EXPECT_EQ(ctx.tx_pdus[4].pdu[0], 0x20u);
+
+  // Direct trigger_bh_rlf / trigger_bh_rlf_recovery on peer 20
+  ASSERT_EQ(nr_bap_entity_trigger_bh_rlf(&ent, 20), 0);
+  EXPECT_EQ(nr_bap_entity_get_bh_rlf_state(&ent, 20), NR_BAP_BH_RLF_DETECTED);
+  ASSERT_EQ(ctx.tx_pdus.size(), 7u);
+  EXPECT_EQ(ctx.tx_pdus[5].pdu[0], 0x18u);
+
+  ASSERT_EQ(nr_bap_entity_trigger_bh_rlf_recovery(&ent, 20), 0);
+  EXPECT_EQ(nr_bap_entity_get_bh_rlf_state(&ent, 20), NR_BAP_BH_RLF_NORMAL);
+  ASSERT_EQ(ctx.tx_pdus.size(), 9u);
+  EXPECT_EQ(ctx.tx_pdus[7].pdu[0], 0x20u);
+
+  nr_bap_entity_destroy(&ent);
+}
+
+struct StressCtx {
+  nr_bap_entity_t *ent;
+  int thread_id;
+};
+
+int noop_tx_cb(void *, uint16_t, uint16_t, const uint8_t *, size_t)
+{
+  return 0;
+}
+
+void noop_rx_cb(void *, const uint8_t *, size_t)
+{
+}
+
+void *stress_worker(void *arg)
+{
+  auto *sc = static_cast<StressCtx *>(arg);
+  const auto pkt = make_ipv4_pkt(htonl(0x0a350114u), htonl(0x0a35010bu), 0);
+  uint8_t rx_pdu[23] = {0};
+  const nr_bap_data_hdr_t local_hdr = {.routing_id = {10, 0}};
+  nr_bap_encode_data_hdr(rx_pdu, &local_hdr);
+  memcpy(rx_pdu + 3, pkt.data(), pkt.size());
+
+  for (int i = 0; i < 500; ++i) {
+    nr_bap_entity_handle_tx_sdu(sc->ent, pkt.data(), pkt.size());
+    nr_bap_entity_handle_rx_pdu(sc->ent, 20, 7, rx_pdu, sizeof(rx_pdu));
+    if (sc->thread_id == 0 && (i % 25) == 0) {
+      nr_bap_entity_on_timer_tick_ms(sc->ent, static_cast<uint64_t>(i));
+    }
+  }
+  return nullptr;
+}
+
+TEST(nr_bap_entity, concurrent_mutex_stress)
+{
+  nr_bap_entity_t ent;
+  nr_bap_entity_config_t cfg = make_default_cfg(10, NR_BAP_ROLE_IAB_MT);
+  cfg.has_default_ul = true;
+  cfg.default_ul_routing_id = {1, 0};
+  cfg.default_ul_next_hop = 20;
+  cfg.default_ul_bh_rlc_ch = 7;
+  const nr_bap_entity_callbacks_t cbs = {noop_tx_cb, noop_rx_cb, nullptr, nullptr};
+  ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &cfg.default_ul_routing_id, 20), 0);
+
+  pthread_t threads[4];
+  StressCtx ctxs[4];
+  for (int i = 0; i < 4; ++i) {
+    ctxs[i] = {&ent, i};
+    ASSERT_EQ(pthread_create(&threads[i], nullptr, stress_worker, &ctxs[i]), 0);
+  }
+  for (int i = 0; i < 4; ++i) {
+    pthread_join(threads[i], nullptr);
+  }
+
+  nr_bap_stats_t stats = {};
+  nr_bap_entity_get_stats(&ent, &stats);
+  EXPECT_EQ(stats.tx_data_pdus, 2000u);
+  EXPECT_EQ(stats.rx_local_sdus, 2000u);
+  nr_bap_entity_destroy(&ent);
+}
+
+TEST(nr_bap_tun, classify_deliver_and_eventfd_shutdown_without_cap_net_admin)
+{
+  MockEntityCtx ctx;
+  nr_bap_entity_t ent;
+  nr_bap_entity_config_t cfg = make_default_cfg(10, NR_BAP_ROLE_IAB_MT);
+  cfg.has_default_ul = true;
+  cfg.default_ul_routing_id = {1, 0};
+  cfg.default_ul_next_hop = 20;
+  cfg.default_ul_bh_rlc_ch = 7;
+  const nr_bap_entity_callbacks_t cbs = {mock_tx_rlc_cb, mock_rx_tun_cb, nullptr, &ctx};
+  ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &cfg.default_ul_routing_id, 20), 0);
+
+  // Pure TX classification without TUN device
+  const auto pkt = make_ipv4_pkt(htonl(0x0a350114u), htonl(0x0a35010bu), 46);
+  ASSERT_EQ(nr_bap_tun_classify_and_tx(&ent, pkt.data(), pkt.size()), 0);
+  ASSERT_EQ(ctx.tx_pdus.size(), 1u);
+  EXPECT_EQ(ctx.tx_pdus[0].next_hop, 20u);
+  EXPECT_EQ(ctx.tx_pdus[0].egress_ch, 7u);
+
+  const uint8_t bad_pkt[4] = {0x12, 0x34, 0x56, 0x78};
+  EXPECT_LT(nr_bap_tun_classify_and_tx(&ent, bad_pkt, sizeof(bad_pkt)), 0);
+
+  // Socketpair end-to-end TUN reader_thread + deliver_rx + immediate eventfd shutdown
+  int sv[2] = {-1, -1};
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv), 0);
+  ASSERT_EQ(fcntl(sv[0], F_SETFL, O_NONBLOCK), 0);
+
+  nr_bap_tun_t tun;
+  ASSERT_EQ(nr_bap_tun_attach_fd(&tun, sv[0], "oaibap0", &ent), 0);
+
+  // Inject packet from peer end sv[1] -> reader_thread classifies & sends to BAP TX
+  ASSERT_EQ(send(sv[1], pkt.data(), pkt.size(), 0), static_cast<ssize_t>(pkt.size()));
+  for (int attempt = 0; attempt < 50 && ctx.tx_count.load(std::memory_order_acquire) < 2u; ++attempt) {
+    usleep(5000);
+  }
+  EXPECT_EQ(ctx.tx_count.load(std::memory_order_acquire), 2u);
+
+  // Deliver RX SDU into TUN fd and read back from sv[1]
+  ASSERT_EQ(nr_bap_tun_deliver_rx(&tun, pkt.data(), pkt.size()), 0);
+  uint8_t rx_buf[64] = {0};
+  const ssize_t rlen = recv(sv[1], rx_buf, sizeof(rx_buf), 0);
+  ASSERT_EQ(rlen, static_cast<ssize_t>(pkt.size()));
+  EXPECT_EQ(memcmp(rx_buf, pkt.data(), pkt.size()), 0);
+
+  // Destroy closes sv[0] and stops reader_thread immediately via stop_efd
+  nr_bap_tun_destroy(&tun);
+  close(sv[1]);
+  nr_bap_entity_destroy(&ent);
+}
+
+TEST(nr_bap_mapping, invalid_prefix_len_rejected)
+{
+  nr_bap_traffic_map_table_t tmap;
+  nr_bap_traffic_map_init(&tmap);
+
+  nr_bap_traffic_map_entry_t bad_v4 = {};
+  bad_v4.dst_ip.is_ipv6 = false;
+  bad_v4.dst_ip.prefix_len = 33;
+  bad_v4.routing_id = {1, 0};
+  bad_v4.next_hop = 20;
+  bad_v4.egress_ch = 7;
+  EXPECT_EQ(nr_bap_traffic_map_add_ip(&tmap, &bad_v4), -EINVAL);
+
+  nr_bap_traffic_map_entry_t bad_v6 = {};
+  bad_v6.dst_ip.is_ipv6 = true;
+  bad_v6.dst_ip.prefix_len = 129;
+  bad_v6.routing_id = {1, 0};
+  bad_v6.next_hop = 20;
+  bad_v6.egress_ch = 7;
+  EXPECT_EQ(nr_bap_traffic_map_add_ip(&tmap, &bad_v6), -EINVAL);
+}
+
+TEST(nr_bap_entity, iab_du_dl_child_route_excluded_and_multi_parent_rlf_recovery)
+{
+  MockEntityCtx ctx;
+  nr_bap_entity_t ent;
+  const nr_bap_entity_config_t cfg = make_default_cfg(10, NR_BAP_ROLE_IAB_DU);
+  const nr_bap_entity_callbacks_t cbs = {mock_tx_rlc_cb, mock_rx_tun_cb, &kMockCtrlCbs, &ctx};
+  ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+
+  ASSERT_EQ(nr_bap_entity_add_child_peer(&ent, 50), 0);
+  // DL route pointing to child peer 50 (UP) MUST NOT be treated as an alternate parent path!
+  const nr_bap_routing_id_t dl_child = {50, 1};
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &dl_child, 50), 0);
+  // Single parent route via 20
+  const nr_bap_routing_id_t ul_p1 = {1, 1};
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &ul_p1, 20), 0);
+
+  const uint8_t rlf_ind = 0x18u;
+  const uint8_t rlf_rec = 0x20u;
+
+  // Parent 20 fails -> only remaining UP route is DL child 50, so 0x18 MUST propagate to child 50!
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 20, 0x0100, &rlf_ind, 1), 0);
+  ASSERT_EQ(ctx.tx_pdus.size(), 1u);
+  EXPECT_EQ(ctx.tx_pdus[0].next_hop, 50u);
+  EXPECT_EQ(ctx.tx_pdus[0].pdu[0], 0x18u);
+  EXPECT_TRUE(ent.propagated_rlf_to_children);
+
+  // Add second parent 21 and recover 20 first to test multi-parent recovery order
+  const nr_bap_routing_id_t ul_p2 = {1, 2};
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &ul_p2, 21), 0);
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 20, 0x0100, &rlf_rec, 1), 0);
+  ASSERT_EQ(ctx.tx_pdus.size(), 2u);
+  EXPECT_EQ(ctx.tx_pdus[1].pdu[0], 0x20u);
+  EXPECT_FALSE(ent.propagated_rlf_to_children);
+
+  // Multi-parent: parent 20 fails (21 still UP -> no propagation), then parent 21 fails (0x18 propagated),
+  // then parent 20 recovers FIRST -> 0x20 MUST propagate to child 50 and clear propagated_rlf_to_children!
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 20, 0x0100, &rlf_ind, 1), 0);
+  EXPECT_EQ(ctx.tx_pdus.size(), 2u);
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 21, 0x0100, &rlf_ind, 1), 0);
+  ASSERT_EQ(ctx.tx_pdus.size(), 3u);
+  EXPECT_EQ(ctx.tx_pdus[2].pdu[0], 0x18u);
+  EXPECT_TRUE(ent.propagated_rlf_to_children);
+
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 20, 0x0100, &rlf_rec, 1), 0);
+  ASSERT_EQ(ctx.tx_pdus.size(), 4u);
+  EXPECT_EQ(ctx.tx_pdus[3].next_hop, 50u);
+  EXPECT_EQ(ctx.tx_pdus[3].pdu[0], 0x20u);
+  EXPECT_FALSE(ent.propagated_rlf_to_children);
+
+  // Subsequent recovery of 21 does NOT duplicate 0x20 to children
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 21, 0x0100, &rlf_rec, 1), 0);
+  EXPECT_EQ(ctx.tx_pdus.size(), 4u);
+
+  nr_bap_entity_destroy(&ent);
+}
+
+TEST(nr_bap_entity, invalid_prior_hop_ctrl_ignored_cleanly)
+{
+  MockEntityCtx ctx;
+  nr_bap_entity_t ent;
+  const nr_bap_entity_config_t cfg = make_default_cfg(10, NR_BAP_ROLE_IAB_DU);
+  const nr_bap_entity_callbacks_t cbs = {mock_tx_rlc_cb, mock_rx_tun_cb, &kMockCtrlCbs, &ctx};
+  ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+  ASSERT_EQ(nr_bap_entity_add_child_peer(&ent, 50), 0);
+  ASSERT_EQ(nr_bap_entity_set_local_bh_rlc_avail_buf_kb(&ent, 7, 128), 0);
+
+  const uint8_t ctrl_bytes[3] = {0x10, 0x18, 0x20};
+  for (uint8_t b : ctrl_bytes) {
+    ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, NR_BAP_INVALID_ADDRESS, 0x0100, &b, 1), 0);
+  }
+  EXPECT_EQ(ent.num_peers, 0u);
+  EXPECT_EQ(ctx.tx_pdus.size(), 0u);
+  EXPECT_EQ(ctx.fc_poll_peers.size(), 0u);
+  EXPECT_EQ(ctx.rlf_ind_peers.size(), 0u);
+  EXPECT_EQ(ctx.rlf_rec_peers.size(), 0u);
+
+  nr_bap_entity_destroy(&ent);
+}
+
+TEST(nr_bap_entity, periodic_fc_child_peers_and_rewritten_vs_rerouted_counters)
+{
+  MockEntityCtx ctx;
+  nr_bap_entity_t ent;
+  nr_bap_entity_config_t cfg = make_default_cfg(10, NR_BAP_ROLE_IAB_DU);
+  cfg.fc_feedback_type = NR_BAP_FC_PER_BH_RLC_CH;
+  cfg.fc_feedback_period_ms = 100;
+  const nr_bap_entity_callbacks_t cbs = {mock_tx_rlc_cb, mock_rx_tun_cb, &kMockCtrlCbs, &ctx};
+  ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+
+  ASSERT_EQ(nr_bap_entity_add_child_peer(&ent, 50), 0);
+  ASSERT_EQ(nr_bap_entity_set_local_bh_rlc_avail_buf_kb(&ent, 7, 64), 0);
+
+  // Periodic FC feedback emitted to child_peer 50 even before any prior RX poll
+  nr_bap_entity_on_timer_tick_ms(&ent, 10);
+  ASSERT_EQ(ctx.tx_pdus.size(), 1u);
+  EXPECT_EQ(ctx.tx_pdus[0].next_hop, 50u);
+  EXPECT_EQ(ctx.tx_pdus[0].pdu[0], 0x00u);
+
+  // Within period (60ms) -> suppressed
+  nr_bap_entity_on_timer_tick_ms(&ent, 60);
+  EXPECT_EQ(ctx.tx_pdus.size(), 1u);
+
+  // After period (110ms) -> emitted once (no duplicate)
+  nr_bap_entity_on_timer_tick_ms(&ent, 110);
+  EXPECT_EQ(ctx.tx_pdus.size(), 2u);
+
+  // Separate rewritten_pdus vs rerouted_pdus counters
+  const nr_bap_routing_id_t p1 = {1, 1};
+  const nr_bap_routing_id_t p2 = {1, 2};
+  const nr_bap_routing_id_t rw_in = {99, 1};
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &p1, 20), 0);
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &p2, 21), 0);
+  const nr_bap_rewrite_entry_t rw = {.ingress = rw_in, .egress = p2, .non_f1_terminating = true, .valid = true};
+  ASSERT_EQ(nr_bap_entity_add_rewrite(&ent, &rw), 0);
+  const nr_bap_transit_map_entry_t tm21 = {NR_BAP_INVALID_ADDRESS, false, 0, 21, 201, true};
+  ASSERT_EQ(nr_bap_entity_add_transit_map(&ent, &tm21), 0);
+
+  // 1) Pure fast-rerouted PDU (link 20 down -> reroute p1 to p2 via 21): rerouted_pdus=1, rewritten_pdus=0
+  ASSERT_EQ(nr_bap_routing_set_link_state(&ent.routing, 20, false), 0);
+  uint8_t pdu_reroute[7] = {0};
+  const nr_bap_data_hdr_t h1 = {.routing_id = p1};
+  ASSERT_EQ(nr_bap_encode_data_hdr(pdu_reroute, &h1), 0);
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 50, 10, pdu_reroute, sizeof(pdu_reroute)), 0);
+
+  // 2) Pure Rel-17 rewritten PDU (rw_in -> p2 via 21): rewritten_pdus=1, rerouted_pdus stays 1
+  uint8_t pdu_rewrite[7] = {0};
+  const nr_bap_data_hdr_t h_rw = {.routing_id = rw_in};
+  ASSERT_EQ(nr_bap_encode_data_hdr(pdu_rewrite, &h_rw), 0);
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 50, 10, pdu_rewrite, sizeof(pdu_rewrite)), 0);
+
+  nr_bap_stats_t stats = {};
+  nr_bap_entity_get_stats(&ent, &stats);
+  EXPECT_EQ(stats.rerouted_pdus, 1u);
+  EXPECT_EQ(stats.rewritten_pdus, 1u);
+
+  nr_bap_entity_destroy(&ent);
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+  logInit();
+  g_log->log_component[BAP].level = OAILOG_INFO;
+  testing::InitGoogleTest(&argc, argv);
+  const int rc = RUN_ALL_TESTS();
+  logTerm();
+  return rc;
+}

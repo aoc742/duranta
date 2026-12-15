@@ -115,6 +115,7 @@ static const char *const flag_name[] = {FOREACH_FLAG(FLAG_TEXT) ""};
   COMP_DEF(OTG_GP_BG, dat)      \
   COMP_DEF(OTG_JITTER, dat)     \
   COMP_DEF(RLC, )               \
+  COMP_DEF(BAP, )               \
   COMP_DEF(PDCP, )              \
   COMP_DEF(RRC, )               \
   COMP_DEF(NAS, log)            \

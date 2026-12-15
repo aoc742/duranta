@@ -791,6 +791,27 @@ ID = LEGACY_RLC_TRACE
     GROUP = ALL:LEGACY_RLC:LEGACY_GROUP_TRACE:LEGACY
     FORMAT = string,log
 
+ID = LEGACY_BAP_INFO
+    DESC = BAP legacy logs - info level
+    GROUP = ALL:LEGACY_BAP:LEGACY_GROUP_INFO:LEGACY
+    FORMAT = string,log
+ID = LEGACY_BAP_ERROR
+    DESC = BAP legacy logs - error level
+    GROUP = ALL:LEGACY_BAP:LEGACY_GROUP_ERROR:LEGACY
+    FORMAT = string,log
+ID = LEGACY_BAP_WARNING
+    DESC = BAP legacy logs - warning level
+    GROUP = ALL:LEGACY_BAP:LEGACY_GROUP_WARNING:LEGACY
+    FORMAT = string,log
+ID = LEGACY_BAP_DEBUG
+    DESC = BAP legacy logs - debug level
+    GROUP = ALL:LEGACY_BAP:LEGACY_GROUP_DEBUG:LEGACY
+    FORMAT = string,log
+ID = LEGACY_BAP_TRACE
+    DESC = BAP legacy logs - trace level
+    GROUP = ALL:LEGACY_BAP:LEGACY_GROUP_TRACE:LEGACY
+    FORMAT = string,log
+
 ID = LEGACY_PDCP_INFO
     DESC = PDCP legacy logs - info level
     GROUP = ALL:LEGACY_PDCP:LEGACY_GROUP_INFO:LEGACY

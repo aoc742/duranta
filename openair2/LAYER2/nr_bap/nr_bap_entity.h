@@ -1,0 +1,155 @@
+/*
+ * SPDX-License-Identifier: LicenseRef-CSSL-1.0
+ */
+
+#ifndef NR_BAP_ENTITY_H_
+#define NR_BAP_ENTITY_H_
+
+#include "nr_bap_mapping.h"
+#include "nr_bap_pdu.h"
+#include "nr_bap_routing.h"
+
+#include <pthread.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+  void (*on_fc_per_ch)(void *ctx, uint16_t peer, const nr_bap_fc_ch_entry_t *entries, size_t count);
+  void (*on_fc_per_route)(void *ctx, uint16_t peer, const nr_bap_fc_route_entry_t *entries, size_t count);
+  void (*on_fc_polling)(void *ctx, uint16_t peer);
+  void (*on_bh_rlf_ind)(void *ctx, uint16_t peer);
+  void (*on_bh_rlf_recovery)(void *ctx, uint16_t peer);
+} nr_bap_ctrl_event_cbs_t;
+
+typedef struct {
+  int (*tx_rlc_cb)(void *ctx, uint16_t next_hop_bap_addr, uint16_t egress_ch, const uint8_t *pdu, size_t pdu_len);
+  void (*rx_tun_cb)(void *ctx, const uint8_t *sdu, size_t sdu_len);
+  const nr_bap_ctrl_event_cbs_t *ctrl_cbs;
+  void *ctx;
+} nr_bap_entity_callbacks_t;
+
+typedef struct {
+  uint16_t local_bap_address;
+  nr_bap_node_role_t role;
+  bool has_default_ul;
+  nr_bap_routing_id_t default_ul_routing_id;
+  uint16_t default_ul_next_hop;
+  uint16_t default_ul_bh_rlc_ch;
+  uint16_t bap_ctrl_pdu_ch;
+  nr_bap_fc_feedback_type_t fc_feedback_type;
+  uint32_t fc_poll_prohibit_ms;
+  uint32_t fc_feedback_period_ms;
+} nr_bap_entity_config_t;
+
+typedef struct {
+  uint16_t peer;
+  uint16_t ch_id;
+  uint32_t avail_kb;
+  bool valid;
+} nr_bap_fc_ch_state_t;
+
+typedef struct {
+  uint16_t peer;
+  nr_bap_routing_id_t routing_id;
+  uint32_t avail_kb;
+  bool valid;
+} nr_bap_fc_route_state_t;
+
+typedef struct {
+  uint16_t ch_id;
+  uint32_t avail_kb;
+  bool valid;
+} nr_bap_local_ch_buf_t;
+
+typedef struct {
+  nr_bap_routing_id_t routing_id;
+  uint32_t avail_kb;
+  bool valid;
+} nr_bap_local_route_buf_t;
+
+typedef struct {
+  uint16_t peer;
+  nr_bap_bh_rlf_state_t state;
+  bool has_last_fc_tx;
+  uint64_t last_fc_tx_ms;
+  bool valid;
+} nr_bap_peer_state_t;
+
+typedef struct {
+  pthread_mutex_t lock;
+  bool lock_initialized;
+  nr_bap_entity_config_t cfg;
+  nr_bap_entity_callbacks_t cbs;
+  nr_bap_routing_table_t routing;
+  nr_bap_traffic_map_table_t traffic_map;
+  nr_bap_transit_map_table_t transit_map;
+
+  nr_bap_fc_ch_state_t peer_ch_fc[NR_BAP_MAX_FC_CH_TRACKED];
+  size_t num_peer_ch_fc;
+  nr_bap_fc_route_state_t peer_route_fc[NR_BAP_MAX_FC_ROUTE_TRACKED];
+  size_t num_peer_route_fc;
+
+  nr_bap_local_ch_buf_t local_ch_buf[NR_BAP_MAX_FC_ENTRIES];
+  size_t num_local_ch_buf;
+  nr_bap_local_route_buf_t local_route_buf[NR_BAP_MAX_FC_ENTRIES];
+  size_t num_local_route_buf;
+
+  nr_bap_peer_state_t peers[NR_BAP_MAX_PEER_LINKS];
+  size_t num_peers;
+
+  uint16_t child_peers[NR_BAP_MAX_CHILD_PEERS];
+  size_t num_child_peers;
+  bool propagated_rlf_to_children;
+
+  uint64_t now_ms;
+  nr_bap_stats_t stats;
+} nr_bap_entity_t;
+
+int nr_bap_entity_init(nr_bap_entity_t *ent, const nr_bap_entity_config_t *cfg, const nr_bap_entity_callbacks_t *cbs);
+void nr_bap_entity_destroy(nr_bap_entity_t *ent);
+
+int nr_bap_entity_add_route(nr_bap_entity_t *ent, const nr_bap_routing_id_t *id, uint16_t next_hop);
+int nr_bap_entity_remove_route(nr_bap_entity_t *ent, const nr_bap_routing_id_t *id);
+int nr_bap_entity_add_rewrite(nr_bap_entity_t *ent, const nr_bap_rewrite_entry_t *entry);
+int nr_bap_entity_remove_rewrite(nr_bap_entity_t *ent, const nr_bap_routing_id_t *ingress_id);
+int nr_bap_entity_add_traffic_map_ip(nr_bap_entity_t *ent, const nr_bap_traffic_map_entry_t *entry);
+int nr_bap_entity_set_non_up_map(nr_bap_entity_t *ent,
+                                 nr_bap_non_up_traffic_type_t type,
+                                 const nr_bap_map_target_t *target);
+int nr_bap_entity_add_transit_map(nr_bap_entity_t *ent, const nr_bap_transit_map_entry_t *entry);
+int nr_bap_entity_add_child_peer(nr_bap_entity_t *ent, uint16_t child_bap_addr);
+
+int nr_bap_entity_set_local_bh_rlc_avail_buf_kb(nr_bap_entity_t *ent, uint16_t ch_id, uint32_t avail_kb);
+int nr_bap_entity_set_local_route_avail_buf_kb(nr_bap_entity_t *ent,
+                                               const nr_bap_routing_id_t *routing_id,
+                                               uint32_t avail_kb);
+bool nr_bap_entity_is_tx_throttled(nr_bap_entity_t *ent,
+                                   uint16_t next_hop,
+                                   uint16_t egress_ch,
+                                   const nr_bap_routing_id_t *routing_id);
+
+int nr_bap_entity_handle_tx_sdu(nr_bap_entity_t *ent, const uint8_t *sdu, size_t sdu_len);
+int nr_bap_entity_handle_tx_non_up_sdu(nr_bap_entity_t *ent,
+                                       nr_bap_non_up_traffic_type_t type,
+                                       const uint8_t *sdu,
+                                       size_t sdu_len);
+int nr_bap_entity_handle_rx_pdu(nr_bap_entity_t *ent,
+                                uint16_t prior_hop,
+                                uint16_t ingress_ch,
+                                const uint8_t *pdu,
+                                size_t pdu_len);
+
+int nr_bap_entity_send_fc_polling(nr_bap_entity_t *ent, uint16_t peer);
+int nr_bap_entity_trigger_bh_rlf(nr_bap_entity_t *ent, uint16_t peer);
+int nr_bap_entity_trigger_bh_rlf_recovery(nr_bap_entity_t *ent, uint16_t peer);
+nr_bap_bh_rlf_state_t nr_bap_entity_get_bh_rlf_state(nr_bap_entity_t *ent, uint16_t peer);
+void nr_bap_entity_on_timer_tick_ms(nr_bap_entity_t *ent, uint64_t now_ms);
+void nr_bap_entity_get_stats(nr_bap_entity_t *ent, nr_bap_stats_t *out_stats);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NR_BAP_ENTITY_H_ */
