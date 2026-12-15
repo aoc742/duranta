@@ -23,3 +23,8 @@ target_link_libraries(benchmark_nr_rlc_am_entity PRIVATE benchmark::benchmark nr
 add_dependencies(tests benchmark_nr_rlc_am_entity)
 add_test(NAME benchmark_nr_rlc_am_entity
   COMMAND ./benchmark_nr_rlc_am_entity)
+
+add_executable(test_nr_bh_rlc_bap test_nr_bh_rlc_bap.cpp)
+target_link_libraries(test_nr_bh_rlc_bap PRIVATE nr_rlc nr_bap MAC_NR_COMMON nr_common asn1_nr_rrc_hdrs ITTI GTest::gtest minimal_lib)
+add_dependencies(tests test_nr_bh_rlc_bap)
+add_test(NAME test_nr_bh_rlc_bap COMMAND ./test_nr_bh_rlc_bap)

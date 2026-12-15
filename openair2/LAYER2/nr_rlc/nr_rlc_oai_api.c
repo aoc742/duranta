@@ -24,12 +24,14 @@
 #include "openair2/F1AP/f1ap_du_rrc_message_transfer.h"
 #include "openair2/F1AP/f1ap_common.h"
 #include "openair2/F1AP/f1ap_ids.h"
+#include "openair2/LAYER2/NR_MAC_COMMON/nr_mac.h"
 #include "openair3/ocp-gtpu/gtp_itf.h"
 #include <stdint.h>
 
 #include <executables/softmodem-common.h>
 
 static nr_rlc_ue_manager_t *nr_rlc_ue_manager;
+static nr_rlc_bh_bap_ops_t g_bh_bap_ops;
 
 /* TODO: handle time a bit more properly */
 static pthread_mutex_t nr_rlc_current_time_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -58,9 +60,90 @@ static uint64_t get_nr_rlc_current_time(void)
   return ret;
 }
 
+static nr_rlc_bh_channel_t *find_bh_ch_by_lcid(nr_rlc_ue_t *ue, logical_chan_id_t bh_lcid)
+{
+  if (!ue)
+    return NULL;
+  for (int i = 0; i < NR_MAX_BH_RLC_CH; i++) {
+    if (ue->bh_ch[i].active && ue->bh_ch[i].bh_lcid == bh_lcid)
+      return &ue->bh_ch[i];
+  }
+  return NULL;
+}
+
+static nr_rlc_bh_channel_t *find_bh_ch_by_ch_id(nr_rlc_ue_t *ue, uint16_t bh_rlc_ch_id)
+{
+  if (!ue)
+    return NULL;
+  for (int i = 0; i < NR_MAX_BH_RLC_CH; i++) {
+    if (ue->bh_ch[i].active && ue->bh_ch[i].bh_rlc_ch_id == bh_rlc_ch_id)
+      return &ue->bh_ch[i];
+  }
+  return NULL;
+}
+
+static nr_rlc_bh_channel_t *find_bh_ch_by_entity(nr_rlc_ue_t *ue, const nr_rlc_entity_t *entity)
+{
+  if (!ue || !entity)
+    return NULL;
+  for (int i = 0; i < NR_MAX_BH_RLC_CH; i++) {
+    if (ue->bh_ch[i].active && ue->bh_ch[i].entity == entity)
+      return &ue->bh_ch[i];
+  }
+  return NULL;
+}
+
+static uint32_t compute_bh_avail_buf_kb(const nr_rlc_bh_channel_t *ch)
+{
+  if (!ch || !ch->active || !ch->entity)
+    return 0u;
+  nr_rlc_entity_buffer_status_t st = ch->entity->buffer_status(ch->entity, 1000 * 1000);
+  uint32_t pending = (uint32_t)(st.tx_size + st.retx_size);
+  uint32_t cap = ch->tx_buf_cap_bytes > 0 ? ch->tx_buf_cap_bytes : (uint32_t)RLC_TX_MAXSIZE;
+  uint32_t avail_bytes = cap > pending ? (cap - pending) : 0u;
+  return avail_bytes / 1024u;
+}
+
+static void notify_bh_avail_buf_kb(const nr_rlc_bh_channel_t *ch)
+{
+  if (!ch || !ch->active || !g_bh_bap_ops.set_local_avail_buf_kb)
+    return;
+  uint32_t avail_kb = compute_bh_avail_buf_kb(ch);
+  g_bh_bap_ops.set_local_avail_buf_kb(ch->bap_ctx, ch->bh_rlc_ch_id, avail_kb);
+}
+
+static void nr_rlc_release_bh_rlc_channel_locked(nr_rlc_ue_t *ue, logical_chan_id_t bh_lcid)
+{
+  nr_rlc_bh_channel_t *ch = find_bh_ch_by_lcid(ue, bh_lcid);
+  if (!ch) {
+    LOG_W(RLC, "Trying to release a non-established BH-RLC channel with LCID %u\n", bh_lcid);
+    return;
+  }
+  if (ch->entity) {
+    ch->entity->delete_entity(ch->entity);
+  }
+  memset(ch, 0, sizeof(*ch));
+}
+
+void nr_rlc_register_bh_bap_ops(const nr_rlc_bh_bap_ops_t *ops)
+{
+  if (ops)
+    g_bh_bap_ops = *ops;
+  else
+    memset(&g_bh_bap_ops, 0, sizeof(g_bh_bap_ops));
+}
+
 static void release_rlc_entity_from_lcid(nr_rlc_ue_t *ue, logical_chan_id_t channel_id)
 {
   AssertFatal(channel_id != 0, "LCID = 0 shouldn't be handled here\n");
+  if (channel_id >= NR_BH_ELCID_BASE) {
+    nr_rlc_release_bh_rlc_channel_locked(ue, channel_id);
+    return;
+  }
+  if (channel_id > 32) {
+    LOG_E(RLC, "Invalid LCID %u in release_rlc_entity_from_lcid\n", channel_id);
+    return;
+  }
   nr_lcid_rb_t *rb = &ue->lcid2rb[channel_id - 1];
   if (rb->type == NR_LCID_NONE)
     return;
@@ -112,8 +195,16 @@ logical_chan_id_t nr_rlc_get_lcid_from_rb(int ue_id, bool is_srb, int rb_id)
 
 static nr_rlc_entity_t *get_rlc_entity_from_lcid(nr_rlc_ue_t *ue, logical_chan_id_t channel_id)
 {
+  if (ue == NULL)
+    return NULL;
   if (channel_id == 0)
     return ue->srb0;
+  if (channel_id >= NR_BH_ELCID_BASE && channel_id <= NR_BH_ELCID_MAX) {
+    nr_rlc_bh_channel_t *ch = find_bh_ch_by_lcid(ue, channel_id);
+    return ch ? ch->entity : NULL;
+  }
+  if (channel_id > 32)
+    return NULL;
   nr_lcid_rb_t *rb = &ue->lcid2rb[channel_id - 1];
   if (rb->type == NR_LCID_NONE)
     return NULL;
@@ -180,16 +271,25 @@ void nr_mac_rlc_data_ind(const module_id_t  module_idP,
   nr_rlc_manager_unlock(nr_rlc_ue_manager);
 }
 
-int nr_mac_rlc_multi_data_req(const module_id_t module_idP,
-                              const uint16_t ue_id,
-                              const bool gnb_flagP,
-                              const logical_chan_id_t channel_idP,
-                              tb_size_t tb_sizeP,
-                              char *buffer_pP,
-                              tb_size_t *pdu_siz,
-                              int pdu_siz_len)
+int nr_mac_rlc_multi_data_req_ext(const module_id_t module_idP,
+                                  const uint16_t ue_id,
+                                  const bool gnb_flagP,
+                                  const logical_chan_id_t channel_idP,
+                                  tb_size_t tb_sizeP,
+                                  char *buffer_pP,
+                                  tb_size_t *pdu_siz,
+                                  int pdu_siz_len,
+                                  uint8_t subhdr_bytes)
 {
   int ret = 0;
+
+  if (subhdr_bytes != 3 && subhdr_bytes != 4 && subhdr_bytes != 5) {
+    LOG_E(RLC, "Invalid subhdr_bytes %u in nr_mac_rlc_multi_data_req_ext\n", subhdr_bytes);
+    return -1;
+  }
+  if (!buffer_pP || !pdu_siz || pdu_siz_len <= 0 || tb_sizeP <= (tb_size_t)subhdr_bytes) {
+    return 0;
+  }
 
   nr_rlc_manager_lock(nr_rlc_ue_manager);
   nr_rlc_ue_t *ue = nr_rlc_manager_get_ue(nr_rlc_ue_manager, ue_id);
@@ -197,18 +297,25 @@ int nr_mac_rlc_multi_data_req(const module_id_t module_idP,
 
   if (rb != NULL) {
     rb->set_time(rb, get_nr_rlc_current_time());
-    while (tb_sizeP - 3 > 0 && pdu_siz_len > 0) {
+    while (tb_sizeP > (tb_size_t)subhdr_bytes && pdu_siz_len > 0) {
       // fill PDU in buffer, store size of PDU
-      pdu_siz[0] = rb->generate_pdu(rb, buffer_pP + 3, tb_sizeP - 3);
+      pdu_siz[0] = rb->generate_pdu(rb, buffer_pP + subhdr_bytes, tb_sizeP - subhdr_bytes);
       if (pdu_siz[0] == 0)
         break;
+      if (pdu_siz[0] > tb_sizeP - subhdr_bytes) {
+        LOG_E(RLC, "Generated RLC PDU %d exceeds remaining TB %d\n", pdu_siz[0], tb_sizeP - subhdr_bytes);
+        break;
+      }
       LOG_D(RLC, "MAC PDU created: instance %d channel_idP %d len %d\n", module_idP, channel_idP, pdu_siz[0]);
       // reserve header
-      tb_sizeP -= 3 + pdu_siz[0];
-      buffer_pP += 3 + pdu_siz[0];
+      tb_sizeP -= (tb_size_t)subhdr_bytes + pdu_siz[0];
+      buffer_pP += (size_t)subhdr_bytes + pdu_siz[0];
       pdu_siz++;
       pdu_siz_len--;
       ret++;
+    }
+    if (ret > 0 && channel_idP >= NR_BH_ELCID_BASE) {
+      notify_bh_avail_buf_kb(find_bh_ch_by_lcid(ue, channel_idP));
     }
   } else {
     LOG_D(RLC, "MAC PDU failed to get created for channel_idP:%d \n", channel_idP);
@@ -222,6 +329,27 @@ int nr_mac_rlc_multi_data_req(const module_id_t module_idP,
       T_INT(channel_idP), T_INT(ret));
 
   return ret;
+}
+
+int nr_mac_rlc_multi_data_req(const module_id_t module_idP,
+                              const uint16_t ue_id,
+                              const bool gnb_flagP,
+                              const logical_chan_id_t channel_idP,
+                              tb_size_t tb_sizeP,
+                              char *buffer_pP,
+                              tb_size_t *pdu_siz,
+                              int pdu_siz_len)
+{
+  const uint8_t subhdr_bytes = channel_idP >= NR_BH_ELCID_BASE ? 5 : 3;
+  return nr_mac_rlc_multi_data_req_ext(module_idP,
+                                       ue_id,
+                                       gnb_flagP,
+                                       channel_idP,
+                                       tb_sizeP,
+                                       buffer_pP,
+                                       pdu_siz,
+                                       pdu_siz_len,
+                                       subhdr_bytes);
 }
 
 tbs_size_t nr_mac_rlc_data_req(const module_id_t  module_idP,
@@ -243,6 +371,9 @@ tbs_size_t nr_mac_rlc_data_req(const module_id_t  module_idP,
     rb->set_time(rb, get_nr_rlc_current_time());
     maxsize = tb_sizeP;
     ret = rb->generate_pdu(rb, buffer_pP, maxsize);
+    if (ret > 0 && channel_idP >= NR_BH_ELCID_BASE) {
+      notify_bh_avail_buf_kb(find_bh_ch_by_lcid(ue, channel_idP));
+    }
   } else {
     LOG_D(RLC, "MAC PDU failed to get created for channel_idP:%d \n", channel_idP);
     ret = 0;
@@ -1227,4 +1358,185 @@ void nr_rlc_srb_recv_sdu(const int ue_id, const logical_chan_id_t channel_id, un
   rb->recv_sdu(rb, (char *)buf, size, -1);
 
   nr_rlc_manager_unlock(nr_rlc_ue_manager);
+}
+
+static void bh_deliver_sdu(void *_ue, nr_rlc_entity_t *entity, char *buf, int size)
+{
+  nr_rlc_ue_t *ue = (nr_rlc_ue_t *)_ue;
+  if (!ue || !entity || !buf || size <= 0)
+    return;
+  nr_rlc_bh_channel_t *ch = find_bh_ch_by_entity(ue, entity);
+  if (!ch) {
+    LOG_W(RLC, "BH-RLC deliver_sdu: entity not found for UE %d\n", ue->ue_id);
+    return;
+  }
+  if (g_bh_bap_ops.handle_rx_pdu) {
+    g_bh_bap_ops.handle_rx_pdu(ch->bap_ctx, ch->peer_bap_addr, ch->bh_rlc_ch_id, (const uint8_t *)buf, (size_t)size);
+  }
+}
+
+static void bh_successful_delivery(void *_ue, nr_rlc_entity_t *entity, int sdu_id)
+{
+  (void)_ue;
+  (void)entity;
+  (void)sdu_id;
+}
+
+static void bh_max_retx_reached(void *_ue, nr_rlc_entity_t *entity)
+{
+  nr_rlc_ue_t *ue = (nr_rlc_ue_t *)_ue;
+  if (!ue || !entity)
+    return;
+  nr_rlc_bh_channel_t *ch = find_bh_ch_by_entity(ue, entity);
+  if (ch && g_bh_bap_ops.trigger_bh_rlf) {
+    g_bh_bap_ops.trigger_bh_rlf(ch->bap_ctx, ch->peer_bap_addr);
+  }
+  if (ue->rlf_handler) {
+    ue->rlf_handler(ue->ue_id);
+  }
+}
+
+int nr_rlc_add_bh_rlc_channel(int ue_id,
+                              uint16_t bh_rlc_ch_id,
+                              logical_chan_id_t bh_lcid,
+                              uint16_t peer_bap_addr,
+                              const struct NR_RLC_Config *rlc_cfg,
+                              void *bap_ctx,
+                              uint32_t tx_buf_cap_bytes)
+{
+  if (bh_lcid < NR_BH_ELCID_BASE || bh_lcid > NR_BH_ELCID_MAX) {
+    LOG_E(RLC, "Invalid BH-RLC eLCID %u (must be in [%d..%d])\n", bh_lcid, NR_BH_ELCID_BASE, NR_BH_ELCID_MAX);
+    return -1;
+  }
+
+  int t_reassembly = 35;
+  int t_status_prohibit = 0;
+  int t_poll_retransmit = 45;
+  int poll_pdu = -1;
+  int poll_byte = -1;
+  int max_retx_threshold = 8;
+  int sn_field_length = 12;
+
+  if (rlc_cfg != NULL) {
+    if (rlc_cfg->present != NR_RLC_Config_PR_am || rlc_cfg->choice.am == NULL) {
+      LOG_E(RLC, "BH-RLC channel %u requires AM RLC config\n", bh_rlc_ch_id);
+      return -1;
+    }
+    const struct NR_RLC_Config__am *am = rlc_cfg->choice.am;
+    t_reassembly = decode_t_reassembly(am->dl_AM_RLC.t_Reassembly);
+    t_status_prohibit = decode_t_status_prohibit(am->dl_AM_RLC.t_StatusProhibit);
+    t_poll_retransmit = decode_t_poll_retransmit(am->ul_AM_RLC.t_PollRetransmit);
+    poll_pdu = decode_poll_pdu(am->ul_AM_RLC.pollPDU);
+    poll_byte = decode_poll_byte(am->ul_AM_RLC.pollByte);
+    max_retx_threshold = decode_max_retx_threshold(am->ul_AM_RLC.maxRetxThreshold);
+    if (am->dl_AM_RLC.sn_FieldLength && am->ul_AM_RLC.sn_FieldLength) {
+      if (*am->dl_AM_RLC.sn_FieldLength != *am->ul_AM_RLC.sn_FieldLength) {
+        LOG_E(RLC, "BH-RLC channel %u DL/UL sn_FieldLength mismatch\n", bh_rlc_ch_id);
+        return -1;
+      }
+      sn_field_length = decode_sn_field_length_am(*am->dl_AM_RLC.sn_FieldLength);
+    } else if (am->dl_AM_RLC.sn_FieldLength || am->ul_AM_RLC.sn_FieldLength) {
+      LOG_E(RLC, "BH-RLC channel %u asymmetric sn_FieldLength presence\n", bh_rlc_ch_id);
+      return -1;
+    }
+  }
+
+  nr_rlc_manager_lock(nr_rlc_ue_manager);
+  nr_rlc_ue_t *ue = nr_rlc_manager_get_ue(nr_rlc_ue_manager, ue_id);
+  if (!ue) {
+    nr_rlc_manager_unlock(nr_rlc_ue_manager);
+    return -1;
+  }
+
+  if (find_bh_ch_by_lcid(ue, bh_lcid) != NULL || find_bh_ch_by_ch_id(ue, bh_rlc_ch_id) != NULL) {
+    LOG_W(RLC, "BH-RLC channel ch_id=%u / bh_lcid=%u already exists for UE %d\n", bh_rlc_ch_id, bh_lcid, ue_id);
+    nr_rlc_manager_unlock(nr_rlc_ue_manager);
+    return -1;
+  }
+
+  int free_idx = -1;
+  for (int i = 0; i < NR_MAX_BH_RLC_CH; i++) {
+    if (!ue->bh_ch[i].active) {
+      free_idx = i;
+      break;
+    }
+  }
+  if (free_idx < 0) {
+    LOG_E(RLC, "BH-RLC channel table full (%d) for UE %d\n", NR_MAX_BH_RLC_CH, ue_id);
+    nr_rlc_manager_unlock(nr_rlc_ue_manager);
+    return -1;
+  }
+
+  const uint32_t cap = tx_buf_cap_bytes > 0 ? tx_buf_cap_bytes : (uint32_t)RLC_TX_MAXSIZE;
+  nr_rlc_entity_t *ent = new_nr_rlc_entity_am(RLC_RX_MAXSIZE,
+                                              (int)cap,
+                                              bh_deliver_sdu,
+                                              ue,
+                                              bh_successful_delivery,
+                                              ue,
+                                              bh_max_retx_reached,
+                                              ue,
+                                              t_poll_retransmit,
+                                              t_reassembly,
+                                              t_status_prohibit,
+                                              poll_pdu,
+                                              poll_byte,
+                                              max_retx_threshold,
+                                              sn_field_length);
+  if (!ent) {
+    nr_rlc_manager_unlock(nr_rlc_ue_manager);
+    return -1;
+  }
+
+  ue->bh_ch[free_idx].active = true;
+  ue->bh_ch[free_idx].bh_rlc_ch_id = bh_rlc_ch_id;
+  ue->bh_ch[free_idx].bh_lcid = bh_lcid;
+  ue->bh_ch[free_idx].peer_bap_addr = peer_bap_addr;
+  ue->bh_ch[free_idx].tx_buf_cap_bytes = cap;
+  ue->bh_ch[free_idx].entity = ent;
+  ue->bh_ch[free_idx].bap_ctx = bap_ctx;
+
+  notify_bh_avail_buf_kb(&ue->bh_ch[free_idx]);
+  nr_rlc_manager_unlock(nr_rlc_ue_manager);
+  return 0;
+}
+
+void nr_rlc_release_bh_rlc_channel(int ue_id, logical_chan_id_t bh_lcid)
+{
+  nr_rlc_manager_lock(nr_rlc_ue_manager);
+  nr_rlc_ue_t *ue = nr_rlc_manager_get_ue(nr_rlc_ue_manager, ue_id);
+  if (ue) {
+    nr_rlc_release_bh_rlc_channel_locked(ue, bh_lcid);
+  }
+  nr_rlc_manager_unlock(nr_rlc_ue_manager);
+}
+
+int nr_rlc_bh_data_req(int ue_id, uint16_t bh_rlc_ch_id, const uint8_t *buf, size_t len)
+{
+  if (!buf || len == 0u || len > (size_t)NR_SDU_MAX)
+    return -1;
+
+  nr_rlc_manager_lock(nr_rlc_ue_manager);
+  nr_rlc_ue_t *ue = nr_rlc_manager_get_ue(nr_rlc_ue_manager, ue_id);
+  nr_rlc_bh_channel_t *ch = find_bh_ch_by_ch_id(ue, bh_rlc_ch_id);
+  if (!ch || !ch->entity) {
+    nr_rlc_manager_unlock(nr_rlc_ue_manager);
+    return -1;
+  }
+
+  ch->entity->set_time(ch->entity, get_nr_rlc_current_time());
+  ch->entity->recv_sdu(ch->entity, (char *)buf, (int)len, -1);
+  notify_bh_avail_buf_kb(ch);
+  nr_rlc_manager_unlock(nr_rlc_ue_manager);
+  return 0;
+}
+
+uint32_t nr_rlc_bh_get_avail_buf_kb(int ue_id, uint16_t bh_rlc_ch_id)
+{
+  nr_rlc_manager_lock(nr_rlc_ue_manager);
+  nr_rlc_ue_t *ue = nr_rlc_manager_get_ue(nr_rlc_ue_manager, ue_id);
+  nr_rlc_bh_channel_t *ch = find_bh_ch_by_ch_id(ue, bh_rlc_ch_id);
+  uint32_t avail_kb = compute_bh_avail_buf_kb(ch);
+  nr_rlc_manager_unlock(nr_rlc_ue_manager);
+  return avail_kb;
 }

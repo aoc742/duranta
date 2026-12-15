@@ -27,7 +27,11 @@ nr_rlc_ue_manager_t *new_nr_rlc_ue_manager(nr_rlc_op_mode_t mode)
     exit(1);
   }
 
-  if (pthread_mutex_init(&ret->lock, NULL)) abort();
+  pthread_mutexattr_t attr;
+  if (pthread_mutexattr_init(&attr)) abort();
+  if (pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE)) abort();
+  if (pthread_mutex_init(&ret->lock, &attr)) abort();
+  pthread_mutexattr_destroy(&attr);
   ret->mode = mode;
 
   return ret;
@@ -125,6 +129,14 @@ void nr_rlc_manager_remove_ue(nr_rlc_ue_manager_t *_m, int ue_id)
   for (j = 0; j < MAX_DRBS_PER_UE; j++)
     if (ue->drb[j] != NULL)
       ue->drb[j]->delete_entity(ue->drb[j]);
+
+  for (j = 0; j < NR_MAX_BH_RLC_CH; j++) {
+    if (ue->bh_ch[j].active && ue->bh_ch[j].entity != NULL) {
+      ue->bh_ch[j].entity->delete_entity(ue->bh_ch[j].entity);
+      ue->bh_ch[j].entity = NULL;
+      ue->bh_ch[j].active = false;
+    }
+  }
 
   free(ue);
 

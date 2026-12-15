@@ -19,12 +19,25 @@ typedef enum {
 
 typedef void (*rlf_handler_t)(int rnti);
 
+#define NR_MAX_BH_RLC_CH 64
+
+typedef struct {
+  bool active;
+  uint16_t bh_rlc_ch_id;
+  logical_chan_id_t bh_lcid;
+  uint16_t peer_bap_addr;
+  uint32_t tx_buf_cap_bytes;
+  nr_rlc_entity_t *entity;
+  void *bap_ctx; /* opaque nr_bap_entity_t*, bypasses PDCP/SDAP */
+} nr_rlc_bh_channel_t;
+
 typedef struct nr_rlc_ue_t {
   int ue_id;
   nr_rlc_entity_t *srb0;
   nr_rlc_entity_t *srb[3];
   nr_rlc_entity_t *drb[MAX_DRBS_PER_UE];
   nr_lcid_rb_t lcid2rb[32];
+  nr_rlc_bh_channel_t bh_ch[NR_MAX_BH_RLC_CH];
   rlf_handler_t rlf_handler;
 } nr_rlc_ue_t;
 
