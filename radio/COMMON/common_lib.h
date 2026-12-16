@@ -594,6 +594,12 @@ void openair0_write_reorder_flush_common(nrue_ru_write_t nrue_ru_write,
                                          int nbAnt,
                                          openair0_timestamp_t force_until,
                                          int wait_ms);
+void openair0_write_reorder_flush_written_common(nrue_ru_write_t nrue_ru_write,
+                                                 PHY_VARS_NR_UE *UE,
+                                                 openair0_device_t *device,
+                                                 int nb_writers,
+                                                 int nbAnt,
+                                                 openair0_timestamp_t min_force_until);
 
 /// number of elements of a ring of at least nb elements of elem_size bytes, a whole number of pages
 int ring_elements(int nb, int elem_size);

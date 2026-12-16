@@ -435,6 +435,25 @@ void openair0_write_reorder_flush_common(nrue_ru_write_t nrue_ru_write,
   pthread_mutex_unlock(&ctx->mutex_store);
 }
 
+void openair0_write_reorder_flush_written_common(nrue_ru_write_t nrue_ru_write,
+                                                 PHY_VARS_NR_UE *UE,
+                                                 openair0_device_t *device,
+                                                 int nb_writers,
+                                                 int nbAnt,
+                                                 openair0_timestamp_t min_force_until)
+{
+  if (device == NULL)
+    return;
+  re_order_t *ctx = &device->reOrder;
+  pthread_mutex_lock(&ctx->mutex_store);
+  if (ctx->initDone) {
+    const openair0_timestamp_t force_until = max(min_force_until, ctx->maxTS);
+    if (force_until > ctx->nextTS)
+      reorder_flush(nrue_ru_write, UE, device, nb_writers - ctx->nb_absent, nbAnt, force_until);
+  }
+  pthread_mutex_unlock(&ctx->mutex_store);
+}
+
 int openair0_write_reorder(openair0_device_t *device, openair0_timestamp_t timestamp, void **txp, int nsamps, int nbAnt, int flags)
 {
   return openair0_write_reorder_common(NULL, NULL, device, timestamp, txp, nsamps, 0, 1, nbAnt, flags);

@@ -87,6 +87,7 @@ void nr_rrc_populate_iab_ue_capability(NR_UE_RRC_INST_t *rrc);
 void nr_rrc_iab_process_reconfiguration(NR_UE_RRC_INST_t *rrc,
                                         NR_RRCReconfiguration_t *reconfiguration,
                                         int gNB_index);
+void nr_rrc_iab_handle_reestab_reconfig_recovery(NR_UE_RRC_INST_t *rrc, uint16_t pre_reconfig_peer);
 void nr_rrc_iab_teardown(NR_UE_RRC_INST_t *rrc);
 /** @}*/
 #endif

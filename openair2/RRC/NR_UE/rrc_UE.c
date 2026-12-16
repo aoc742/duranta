@@ -517,13 +517,19 @@ static uint16_t nr_rrc_extract_bh_rlc_ch_id(const BIT_STRING_t *bs)
   return (uint16_t)((((uint16_t)bs->buf[0]) << 8) | bs->buf[1]);
 }
 
+static void nr_rrc_initiate_rrcReestablishment(NR_UE_RRC_INST_t *rrc, NR_ReestablishmentCause_t cause);
+static void nr_rrc_iab_maybe_publish_ipc(NR_UE_RRC_INST_t *rrc);
+
 static int rrc_iab_bap_tx_rlc_cb(void *ctx, uint16_t next_hop_bap_addr, uint16_t egress_ch, const uint8_t *pdu, size_t pdu_len)
 {
   NR_UE_RRC_INST_t *rrc = (NR_UE_RRC_INST_t *)ctx;
   (void)next_hop_bap_addr;
   if (!rrc)
     return -1;
-  return nr_rlc_bh_data_req((int)rrc->ue_id, egress_ch, pdu, pdu_len);
+  const uint16_t ch_id = (egress_ch != 0u) ? egress_ch : rrc->iab_ctx.default_ul_bh_rlc_ch;
+  if (ch_id == 0u)
+    return -1;
+  return nr_rlc_bh_data_req((int)rrc->ue_id, ch_id, pdu, pdu_len);
 }
 
 static void rrc_iab_bap_rx_tun_cb(void *ctx, const uint8_t *sdu, size_t sdu_len)
@@ -626,11 +632,170 @@ static void rrc_iab_ipc_pre_bsr_cb(void *ctx, const iab_ipc_pre_bsr_trigger_t *t
            trig->delay_budget_ms);
 }
 
+static void rrc_iab_bap_ctrl_bh_rlf_ind_cb(void *ctx, uint16_t prior_hop)
+{
+  NR_UE_RRC_INST_t *rrc = (NR_UE_RRC_INST_t *)ctx;
+  if (!rrc || !rrc->is_iab_mt || !rrc->iab_ctx.bap_initialized)
+    return;
+  if (!nr_bap_entity_has_alternate_up_path(&rrc->iab_ctx.bap_entity, prior_hop)) {
+    if (rrc->iab_ctx.ipc_initialized) {
+      iab_ipc_bh_rlf_event_t evt = {
+          .parent_bap_address = prior_hop,
+          .state = IAB_IPC_BH_RLF_DETECTED,
+          .reserved = 0,
+          .cause = 0,
+      };
+      const int rc = nr_bap_ipc_send_bh_rlf(&rrc->iab_ctx.ipc_srv, &evt);
+      RRCLOG_W("IAB-MT: Upstream BH_RLF_INDICATION from 0x%03x (no alt up path), emitted BH_RLF_DETECTED (rc=%d)\n",
+               prior_hop,
+               rc);
+    }
+    if (rrc->as_security_activated && !nr_timer_is_active(&rrc->timers_and_constants.T311)
+        && !nr_timer_is_active(&rrc->timers_and_constants.T301) && rrc->ra_trigger != RRC_CONNECTION_REESTABLISHMENT) {
+      nr_rrc_initiate_rrcReestablishment(rrc, NR_ReestablishmentCause_otherFailure);
+    }
+  }
+}
+
+static void rrc_iab_bap_ctrl_bh_rlf_recovery_cb(void *ctx, uint16_t prior_hop)
+{
+  NR_UE_RRC_INST_t *rrc = (NR_UE_RRC_INST_t *)ctx;
+  if (!rrc || !rrc->is_iab_mt || !rrc->iab_ctx.ipc_initialized)
+    return;
+  iab_ipc_bh_rlf_event_t evt = {
+      .parent_bap_address = prior_hop,
+      .state = IAB_IPC_BH_RLF_NORMAL,
+      .reserved = 0,
+      .cause = 0,
+  };
+  const int rc = nr_bap_ipc_send_bh_rlf(&rrc->iab_ctx.ipc_srv, &evt);
+  RRCLOG_I("IAB-MT: Upstream BH_RLF_RECOVERY_INDICATION from 0x%03x, emitted BH_RLF_NORMAL (rc=%d)\n",
+           prior_hop,
+           rc);
+}
+
+static void rrc_iab_ipc_parent_route_cfg_cb(void *ctx, const iab_ipc_parent_route_cfg_t *cfg)
+{
+  NR_UE_RRC_INST_t *rrc = (NR_UE_RRC_INST_t *)ctx;
+  if (!rrc || !cfg || !rrc->iab_ctx.bap_initialized)
+    return;
+  if (!nr_bap_is_valid_address(cfg->parent_bap_address) || !nr_bap_is_valid_address(cfg->donor_bap_address))
+    return;
+
+  const uint16_t ch_id = (cfg->default_ul_bh_rlc_ch != 0u) ? cfg->default_ul_bh_rlc_ch : rrc->iab_ctx.default_ul_bh_rlc_ch;
+  const uint16_t prev_peer = rrc->iab_ctx.peer_bap_address;
+  const uint16_t prev_donor = rrc->iab_ctx.donor_bap_address;
+  const uint16_t prev_ch = rrc->iab_ctx.default_ul_bh_rlc_ch;
+
+  rrc->iab_ctx.peer_bap_address = cfg->parent_bap_address;
+  rrc->iab_ctx.donor_bap_address = cfg->donor_bap_address;
+  if (ch_id != 0u)
+    rrc->iab_ctx.default_ul_bh_rlc_ch = ch_id;
+
+  for (int k = 0; k < NR_RRC_MAX_BH_RLC_CH; k++) {
+    if (rrc->iab_ctx.bh_ch_map[k].active) {
+      rrc->iab_ctx.bh_ch_map[k].peer_bap_addr = cfg->parent_bap_address;
+      (void)nr_rlc_update_bh_rlc_peer((int)rrc->ue_id,
+                                      rrc->iab_ctx.bh_ch_map[k].bh_rlc_ch_id,
+                                      cfg->parent_bap_address);
+    }
+  }
+  if (ch_id != 0u) {
+    (void)nr_rlc_update_bh_rlc_peer((int)rrc->ue_id, ch_id, cfg->parent_bap_address);
+  }
+
+  nr_bap_routing_id_t new_ul_id = {
+      .bap_address = cfg->donor_bap_address,
+      .path_id = cfg->default_ul_path_id,
+  };
+  pthread_mutex_lock(&rrc->iab_ctx.bap_entity.lock);
+  const nr_bap_routing_id_t old_ul_id = rrc->iab_ctx.bap_entity.cfg.default_ul_routing_id;
+  const uint16_t old_path = old_ul_id.path_id;
+  const bool old_has_ul = rrc->iab_ctx.bap_entity.cfg.has_default_ul;
+  if (cfg->replace_routes != 0u && old_has_ul) {
+    (void)nr_bap_routing_remove(&rrc->iab_ctx.bap_entity.routing, &old_ul_id);
+  }
+  rrc->iab_ctx.bap_entity.cfg.has_default_ul = true;
+  rrc->iab_ctx.bap_entity.cfg.default_ul_routing_id = new_ul_id;
+  rrc->iab_ctx.bap_entity.cfg.default_ul_next_hop = cfg->parent_bap_address;
+  if (ch_id != 0u) {
+    rrc->iab_ctx.bap_entity.cfg.default_ul_bh_rlc_ch = ch_id;
+    rrc->iab_ctx.bap_entity.cfg.bap_ctrl_pdu_ch = ch_id;
+  }
+  (void)nr_bap_routing_add_or_update(&rrc->iab_ctx.bap_entity.routing, &new_ul_id, cfg->parent_bap_address);
+  (void)nr_bap_routing_set_link_state(&rrc->iab_ctx.bap_entity.routing, cfg->parent_bap_address, true);
+  nr_bap_traffic_map_set_default_ul(&rrc->iab_ctx.bap_entity.traffic_map, &new_ul_id, cfg->parent_bap_address, ch_id);
+  if (ch_id != 0u) {
+    nr_bap_transit_map_set_default_ul(&rrc->iab_ctx.bap_entity.transit_map, ch_id);
+  }
+  pthread_mutex_unlock(&rrc->iab_ctx.bap_entity.lock);
+
+  if (nr_bap_entity_get_bh_rlf_state(&rrc->iab_ctx.bap_entity, cfg->parent_bap_address) != NR_BAP_BH_RLF_NORMAL) {
+    (void)nr_bap_entity_trigger_bh_rlf_recovery(&rrc->iab_ctx.bap_entity, cfg->parent_bap_address);
+    if (rrc->iab_ctx.ipc_initialized) {
+      iab_ipc_bh_rlf_event_t evt = {
+          .parent_bap_address = cfg->parent_bap_address,
+          .state = IAB_IPC_BH_RLF_NORMAL,
+          .reserved = 0,
+          .cause = 0,
+      };
+      (void)nr_bap_ipc_send_bh_rlf(&rrc->iab_ctx.ipc_srv, &evt);
+    }
+  }
+
+  RRCLOG_I("IAB-MT: Applied PARENT_ROUTE_CFG parent=0x%03x donor=0x%03x path=%u ch=%u replace=%u\n",
+           cfg->parent_bap_address,
+           cfg->donor_bap_address,
+           cfg->default_ul_path_id,
+           ch_id,
+           cfg->replace_routes);
+
+  if (prev_peer != cfg->parent_bap_address || prev_donor != cfg->donor_bap_address || old_path != cfg->default_ul_path_id
+      || prev_ch != ch_id) {
+    rrc->iab_ctx.ipc_mt_update_pending = true;
+  }
+  if (rrc->iab_ctx.ipc_mt_ready_published && rrc->iab_ctx.ipc_mt_update_pending) {
+    nr_rrc_iab_maybe_publish_ipc(rrc);
+  }
+}
+
+static void rrc_iab_ipc_bap_route_cfg_cb(void *ctx, const iab_ipc_bap_route_cfg_t *cfg)
+{
+  NR_UE_RRC_INST_t *rrc = (NR_UE_RRC_INST_t *)ctx;
+  if (!rrc || !cfg || !rrc->iab_ctx.bap_initialized)
+    return;
+  const nr_bap_routing_id_t id = {cfg->bap_address, cfg->bap_path_id};
+  if (cfg->is_remove == 0u) {
+    pthread_mutex_lock(&rrc->iab_ctx.bap_entity.lock);
+    const bool is_donor_ul =
+        rrc->iab_ctx.bap_entity.cfg.has_default_ul
+        && cfg->bap_address == rrc->iab_ctx.bap_entity.cfg.default_ul_routing_id.bap_address;
+    pthread_mutex_unlock(&rrc->iab_ctx.bap_entity.lock);
+    const int rc = is_donor_ul
+                       ? nr_bap_entity_add_route(&rrc->iab_ctx.bap_entity, &id, cfg->next_hop_bap_address)
+                       : nr_bap_entity_add_downstream_route(&rrc->iab_ctx.bap_entity, &id, cfg->next_hop_bap_address);
+    RRCLOG_I("IAB-MT: Applied BAP_ROUTE_CFG add (0x%03x, path=%u) -> next_hop=0x%03x %s (rc=%d)\n",
+             cfg->bap_address,
+             cfg->bap_path_id,
+             cfg->next_hop_bap_address,
+             is_donor_ul ? "upstream" : "downstream",
+             rc);
+  } else {
+    const int rc = nr_bap_entity_remove_route(&rrc->iab_ctx.bap_entity, &id);
+    RRCLOG_I("IAB-MT: Applied BAP_ROUTE_CFG remove (0x%03x, path=%u) (rc=%d)\n",
+             cfg->bap_address,
+             cfg->bap_path_id,
+             rc);
+  }
+}
+
 static void rrc_iab_fill_bap_cbs(NR_UE_RRC_INST_t *rrc)
 {
   rrc->iab_ctx.bap_cbs.tx_rlc_cb = rrc_iab_bap_tx_rlc_cb;
   rrc->iab_ctx.bap_cbs.rx_tun_cb = rrc_iab_bap_rx_tun_cb;
-  rrc->iab_ctx.bap_cbs.ctrl_cbs = NULL;
+  rrc->iab_ctx.bap_ctrl_cbs.on_bh_rlf_ind = rrc_iab_bap_ctrl_bh_rlf_ind_cb;
+  rrc->iab_ctx.bap_ctrl_cbs.on_bh_rlf_recovery = rrc_iab_bap_ctrl_bh_rlf_recovery_cb;
+  rrc->iab_ctx.bap_cbs.ctrl_cbs = &rrc->iab_ctx.bap_ctrl_cbs;
   rrc->iab_ctx.bap_cbs.ctx = rrc;
   rrc->iab_ctx.bap_cbs.tx_du_transit_cb =
       (rrc->iab_ctx.ipc_uds_path[0] != '\0') ? rrc_iab_bap_tx_du_transit_cb : NULL;
@@ -647,6 +812,8 @@ static void nr_rrc_iab_ensure_ipc_started(NR_UE_RRC_INST_t *rrc)
   ipc_cbs.on_du_ready = rrc_iab_ipc_du_ready_cb;
   ipc_cbs.on_du_to_mt_pdu = rrc_iab_ipc_du_to_mt_pdu_cb;
   ipc_cbs.on_pre_bsr_trigger = rrc_iab_ipc_pre_bsr_cb;
+  ipc_cbs.on_parent_route_cfg = rrc_iab_ipc_parent_route_cfg_cb;
+  ipc_cbs.on_bap_route_cfg = rrc_iab_ipc_bap_route_cfg_cb;
   ipc_cbs.ctx = rrc;
 
   const int rc = nr_bap_ipc_start(&rrc->iab_ctx.ipc_srv, rrc->iab_ctx.ipc_uds_path, &ipc_cbs);
@@ -701,10 +868,18 @@ static void nr_rrc_iab_maybe_publish_ipc(NR_UE_RRC_INST_t *rrc)
            "%s",
            rrc->iab_ctx.bap_tun_initialized ? rrc->iab_ctx.bap_tun.ifname : NR_BAP_TUN_DEFAULT_IFNAME);
 
-  const int rc = nr_bap_ipc_publish_mt_ready(&rrc->iab_ctx.ipc_srv, &ready);
+  const bool was_published = rrc->iab_ctx.ipc_mt_ready_published;
+  if (was_published && !rrc->iab_ctx.ipc_mt_update_pending)
+    return;
+
+  const int rc = was_published
+                     ? nr_bap_ipc_publish_mt_update(&rrc->iab_ctx.ipc_srv, &ready)
+                     : nr_bap_ipc_publish_mt_ready(&rrc->iab_ctx.ipc_srv, &ready);
   if (rc == 0) {
     rrc->iab_ctx.ipc_mt_ready_published = true;
-    RRCLOG_I("IAB-MT: Published MT_READY bap=0x%03x donor=0x%03x parent=0x%03x ch=%u shm=%s\n",
+    rrc->iab_ctx.ipc_mt_update_pending = false;
+    RRCLOG_I("IAB-MT: Published %s bap=0x%03x donor=0x%03x parent=0x%03x ch=%u shm=%s\n",
+             was_published ? "MT_UPDATE" : "MT_READY",
              ready.bap_address,
              ready.donor_bap_address,
              ready.parent_bap_address,
@@ -759,6 +934,41 @@ static void nr_rrc_iab_stop_ipc_safe(NR_UE_RRC_INST_t *rrc)
     rrc->iab_ctx.ipc_initialized = false;
   }
   rrc->iab_ctx.ipc_mt_ready_published = false;
+  rrc->iab_ctx.ipc_mt_update_pending = false;
+}
+
+void nr_rrc_iab_handle_reestab_reconfig_recovery(NR_UE_RRC_INST_t *rrc, uint16_t pre_reconfig_peer)
+{
+  if (!rrc || !rrc->is_iab_mt)
+    return;
+  if (rrc->iab_ctx.bap_initialized) {
+    if (nr_bap_is_valid_address(pre_reconfig_peer) && pre_reconfig_peer != rrc->iab_ctx.peer_bap_address) {
+      (void)nr_bap_entity_trigger_bh_rlf_recovery(&rrc->iab_ctx.bap_entity, pre_reconfig_peer);
+    }
+    if (nr_bap_is_valid_address(rrc->iab_ctx.peer_bap_address)) {
+      (void)nr_bap_entity_trigger_bh_rlf_recovery(&rrc->iab_ctx.bap_entity, rrc->iab_ctx.peer_bap_address);
+    }
+  }
+  if (rrc->iab_ctx.ipc_initialized) {
+    if (nr_bap_is_valid_address(pre_reconfig_peer) && pre_reconfig_peer != rrc->iab_ctx.peer_bap_address) {
+      iab_ipc_bh_rlf_event_t prev_evt = {
+          .parent_bap_address = pre_reconfig_peer,
+          .state = IAB_IPC_BH_RLF_NORMAL,
+          .reserved = 0,
+          .cause = 0,
+      };
+      (void)nr_bap_ipc_send_bh_rlf(&rrc->iab_ctx.ipc_srv, &prev_evt);
+    }
+    if (nr_bap_is_valid_address(rrc->iab_ctx.peer_bap_address)) {
+      iab_ipc_bh_rlf_event_t evt = {
+          .parent_bap_address = rrc->iab_ctx.peer_bap_address,
+          .state = IAB_IPC_BH_RLF_NORMAL,
+          .reserved = 0,
+          .cause = 0,
+      };
+      (void)nr_bap_ipc_send_bh_rlf(&rrc->iab_ctx.ipc_srv, &evt);
+    }
+  }
 }
 
 void nr_rrc_iab_teardown(NR_UE_RRC_INST_t *rrc)
@@ -787,6 +997,7 @@ void nr_rrc_iab_teardown(NR_UE_RRC_INST_t *rrc)
   memset(rrc->iab_ctx.ip_addrs, 0, sizeof(rrc->iab_ctx.ip_addrs));
   rrc->iab_ctx.ip_request_sent = false;
   rrc->iab_ctx.bap_address_configured = false;
+  rrc->iab_ctx.bap_tick_ms = 0;
   rrc->iab_ctx.local_bap_address = 0;
   rrc->iab_ctx.donor_bap_address = 0;
   rrc->iab_ctx.peer_bap_address = 0;
@@ -1523,13 +1734,15 @@ static void nr_rrc_process_iab_bap_config(NR_UE_RRC_INST_t *rrc, const NR_SetupR
 
   const NR_BAP_Config_r16_t *bap_cfg = bap_config_rel->choice.setup;
   nr_bap_entity_config_t cfg = {0};
-  if (rrc->iab_ctx.bap_initialized) {
+  nr_bap_entity_config_t prev_cfg = {0};
+  const bool was_init = rrc->iab_ctx.bap_initialized;
+  if (was_init) {
     pthread_mutex_lock(&rrc->iab_ctx.bap_entity.lock);
     cfg = rrc->iab_ctx.bap_entity.cfg;
+    prev_cfg = cfg;
     pthread_mutex_unlock(&rrc->iab_ctx.bap_entity.lock);
   }
   cfg.role = NR_BAP_ROLE_IAB_MT;
-  cfg.bap_ctrl_pdu_ch = 0;
 
   if (bap_cfg->bap_Address_r16) {
     cfg.local_bap_address = nr_rrc_extract_bap_address(bap_cfg->bap_Address_r16);
@@ -1544,6 +1757,7 @@ static void nr_rrc_process_iab_bap_config(NR_UE_RRC_INST_t *rrc, const NR_SetupR
     cfg.default_ul_routing_id.bap_address = nr_rrc_extract_bap_address(&bap_cfg->defaultUL_BAP_RoutingID_r16->bap_Address_r16);
     cfg.default_ul_routing_id.path_id = nr_rrc_extract_bap_address(&bap_cfg->defaultUL_BAP_RoutingID_r16->bap_PathId_r16);
     cfg.default_ul_next_hop = cfg.default_ul_routing_id.bap_address;
+    rrc->iab_ctx.donor_bap_address = cfg.default_ul_routing_id.bap_address;
     rrc->iab_ctx.peer_bap_address = cfg.default_ul_next_hop;
   }
 
@@ -1551,6 +1765,7 @@ static void nr_rrc_process_iab_bap_config(NR_UE_RRC_INST_t *rrc, const NR_SetupR
     cfg.default_ul_bh_rlc_ch = nr_rrc_extract_bh_rlc_ch_id(bap_cfg->defaultUL_BH_RLC_Channel_r16);
     rrc->iab_ctx.default_ul_bh_rlc_ch = cfg.default_ul_bh_rlc_ch;
   }
+  cfg.bap_ctrl_pdu_ch = (cfg.default_ul_bh_rlc_ch != 0u) ? cfg.default_ul_bh_rlc_ch : rrc->iab_ctx.default_ul_bh_rlc_ch;
 
   if (bap_cfg->flowControlFeedbackType_r16) {
     switch (*bap_cfg->flowControlFeedbackType_r16) {
@@ -1567,6 +1782,18 @@ static void nr_rrc_process_iab_bap_config(NR_UE_RRC_INST_t *rrc, const NR_SetupR
         cfg.fc_feedback_type = NR_BAP_FC_NONE;
         break;
     }
+  }
+  if (cfg.fc_feedback_type != NR_BAP_FC_NONE && cfg.fc_feedback_period_ms == 0) {
+    cfg.fc_feedback_period_ms = 20;
+  }
+
+  if (was_init
+      && (prev_cfg.local_bap_address != cfg.local_bap_address
+          || prev_cfg.default_ul_routing_id.bap_address != cfg.default_ul_routing_id.bap_address
+          || prev_cfg.default_ul_routing_id.path_id != cfg.default_ul_routing_id.path_id
+          || prev_cfg.default_ul_next_hop != cfg.default_ul_next_hop
+          || prev_cfg.default_ul_bh_rlc_ch != cfg.default_ul_bh_rlc_ch)) {
+    rrc->iab_ctx.ipc_mt_update_pending = true;
   }
 
   rrc_iab_fill_bap_cbs(rrc);
@@ -1833,6 +2060,23 @@ static void nr_rrc_manage_iab_cellgroup_ext(NR_UE_RRC_INST_t *rrc, const NR_Cell
 
         int existing_idx = nr_rrc_find_bh_ch_map(rrc, ch_id);
         if (existing_idx >= 0) {
+          if (bh_ch->reestablishRLC_r16) {
+            (void)nr_rlc_reestablish_bh_rlc_channel((int)rrc->ue_id, ch_id);
+            RRCLOG_I("IAB-MT: Re-established BH-RLC channel ch_id=%u lcid=%u\n",
+                     ch_id,
+                     rrc->iab_ctx.bh_ch_map[existing_idx].bh_lcid);
+          }
+          if (rrc->iab_ctx.bh_ch_map[existing_idx].peer_bap_addr != peer_bap_addr) {
+            rrc->iab_ctx.bh_ch_map[existing_idx].peer_bap_addr = peer_bap_addr;
+            (void)nr_rlc_update_bh_rlc_peer((int)rrc->ue_id, ch_id, peer_bap_addr);
+            rrc->iab_ctx.ipc_mt_update_pending = true;
+          }
+          if (rrc->iab_ctx.bh_ch_map[existing_idx].bh_lcid == bh_lcid && bh_ch->rlc_Config_r16 == NULL) {
+            continue;
+          }
+          if (rrc->iab_ctx.bh_ch_map[existing_idx].bh_lcid == bh_lcid && bh_ch->reestablishRLC_r16 != NULL) {
+            continue;
+          }
           nr_rlc_release_bh_rlc_channel((int)rrc->ue_id, rrc->iab_ctx.bh_ch_map[existing_idx].bh_lcid);
           memset(&rrc->iab_ctx.bh_ch_map[existing_idx], 0, sizeof(rrc->iab_ctx.bh_ch_map[existing_idx]));
         }
@@ -1858,6 +2102,7 @@ static void nr_rrc_manage_iab_cellgroup_ext(NR_UE_RRC_INST_t *rrc, const NR_Cell
             rrc->iab_ctx.bh_ch_map[slot].bh_lcid = bh_lcid;
             rrc->iab_ctx.bh_ch_map[slot].peer_bap_addr = peer_bap_addr;
           }
+          rrc->iab_ctx.ipc_mt_update_pending = true;
           RRCLOG_I("IAB-MT: Added BH-RLC channel ch_id=%u bh_lcid=%u peer_bap=0x%03x\n",
                    ch_id,
                    bh_lcid,
@@ -2695,7 +2940,7 @@ static void nr_rrc_ue_process_rrcReconfiguration(NR_UE_RRC_INST_t *rrc, int gNB_
         nr_neighbor_cell_info_t neighbor_cells[NUMBER_OF_NEIGHBORING_CELLS_MAX];
         int num_neighbors = 0;
         nr_rrc_ue_process_measConfig(rrcNB, ie->measConfig, &rrc->timers_and_constants, neighbor_cells, &num_neighbors, NUMBER_OF_NEIGHBORING_CELLS_MAX, rrc->phyCellID);
-        if (num_neighbors > 0) {
+        if (num_neighbors > 0 || ie->measConfig->measIdToRemoveList || ie->measConfig->measObjectToRemoveList) {
           nr_rrc_mac_config_req_meas(rrc->ue_id, neighbor_cells, num_neighbors);
         }
       }
@@ -3931,6 +4176,8 @@ static int nr_rrc_ue_decode_dcch(NR_UE_RRC_INST_t *rrc,
           break;
 
         case NR_DL_DCCH_MessageType__c1_PR_rrcReconfiguration: {
+          const bool was_reconfig_after_reestab = rrc->reconfig_after_reestab;
+          const uint16_t pre_reconfig_peer = rrc->iab_ctx.peer_bap_address;
           if (rrc->reconfig_after_reestab) {
             // if this is the first RRCReconfiguration message after successful completion of the RRC re-establishment procedure
             // resume SRB2 and DRBs that are suspended
@@ -3942,6 +4189,7 @@ static int nr_rrc_ue_decode_dcch(NR_UE_RRC_INST_t *rrc,
               rrc_msg.payload.resume_rb.rb_id = 2;
               nr_rrc_send_msg_to_mac(rrc, &rrc_msg);
             }
+            bool drb1_resumed = false;
             for (int i = 1; i <= MAX_DRBS_PER_UE; i++) {
               if (get_DRB_status(rrc, i) == RB_SUSPENDED) {
                 set_DRB_status(rrc, i, RB_ESTABLISHED);
@@ -3950,11 +4198,31 @@ static int nr_rrc_ue_decode_dcch(NR_UE_RRC_INST_t *rrc,
                 rrc_msg.payload.resume_rb.is_srb = false;
                 rrc_msg.payload.resume_rb.rb_id = i;
                 nr_rrc_send_msg_to_mac(rrc, &rrc_msg);
+                if (i == 1)
+                  drb1_resumed = true;
+              }
+            }
+            if (rrc->is_iab_mt) {
+              if (!drb1_resumed) {
+                nr_mac_rrc_message_t rrc_msg = {0};
+                rrc_msg.payload_type = NR_MAC_RRC_RESUME_RB;
+                rrc_msg.payload.resume_rb.is_srb = false;
+                rrc_msg.payload.resume_rb.rb_id = 1;
+                nr_rrc_send_msg_to_mac(rrc, &rrc_msg);
+              }
+              nr_rrc_mac_resume_bh_lcs(rrc->ue_id);
+              for (int k = 0; k < NR_RRC_MAX_BH_RLC_CH; k++) {
+                if (rrc->iab_ctx.bh_ch_map[k].active) {
+                  (void)nr_rlc_reestablish_bh_rlc_channel((int)rrc->ue_id, rrc->iab_ctx.bh_ch_map[k].bh_rlc_ch_id);
+                }
               }
             }
             rrc->reconfig_after_reestab = false;
           }
           nr_rrc_ue_process_rrcReconfiguration(rrc, gNB_indexP, c1->choice.rrcReconfiguration);
+          if (was_reconfig_after_reestab && rrc->is_iab_mt) {
+            nr_rrc_iab_handle_reestab_reconfig_recovery(rrc, pre_reconfig_peer);
+          }
           nr_rrc_ue_generate_RRCReconfigurationComplete(rrc, Srb_id, c1->choice.rrcReconfiguration->rrc_TransactionIdentifier);
         } break;
 
@@ -4185,7 +4453,7 @@ static void handle_event_a3(l3_measurements_t *l3_measurements,
   }
 
   int rsrp_offset = event_A3->a3_Offset.choice.rsrp >> 1;
-  int rsrp_hysteresis = event_A3->hysteresis;
+  int rsrp_hysteresis = event_A3->hysteresis >> 1;
 
   // Check all neighboring cells for Event A3 condition
   bool entry_cond_met = false;
@@ -4729,7 +4997,7 @@ void handle_rlf_detection(NR_UE_RRC_INST_t *rrc)
     }
   }
 
-  if (rrc->as_security_activated && srb2 && any_drb) // initiate the connection re-establishment procedure
+  if (rrc->as_security_activated && ((srb2 && any_drb) || rrc->is_iab_mt)) // initiate the connection re-establishment procedure
     nr_rrc_initiate_rrcReestablishment(rrc, NR_ReestablishmentCause_otherFailure);
   else {
     NR_Release_Cause_t cause = rrc->as_security_activated ? RRC_CONNECTION_FAILURE : OTHER;
@@ -4782,7 +5050,7 @@ void handle_t304_expiry(NR_UE_RRC_INST_t *rrc)
     }
   }
 
-  if (rrc->as_security_activated && srb2 && any_drb)
+  if (rrc->as_security_activated && ((srb2 && any_drb) || rrc->is_iab_mt))
     nr_rrc_initiate_rrcReestablishment(rrc, NR_ReestablishmentCause_handoverFailure);
   else {
     NR_Release_Cause_t cause = rrc->as_security_activated ? RRC_CONNECTION_FAILURE : OTHER;

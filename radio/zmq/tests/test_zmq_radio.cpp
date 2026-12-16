@@ -20,6 +20,7 @@ softmodem_params_t *get_softmodem_params(void)
 #include <thread>
 #include <vector>
 #include "../zmq_simd.h"
+#include "../zmq_imported.h"
 
 configmodule_interface_t *uniqCfg = NULL;
 
@@ -191,6 +192,68 @@ TEST_F(ZMQTest, TxRxSamplesSIMD)
   t2.join();
 }
 
+TEST_F(ZMQTest, OverlapTrimAfterAlign)
+{
+  std::thread t1([this]() {
+    c16_t rx_samples[20];
+    openair0_timestamp_t rx_timestamp;
+    void *samples[1] = {rx_samples};
+    ASSERT_EQ(device1.trx_read_func(&device1, &rx_timestamp, samples, 20, 1), 20);
+
+    // Full overlap: timestamp + 10 <= sample_count_ (rx_timestamp + 20) -> cleanly dropped
+    c16_t stale_samples[10];
+    for (int i = 0; i < 10; i++) {
+      stale_samples[i].r = 999;
+      stale_samples[i].i = -999;
+    }
+    samples[0] = stale_samples;
+    ASSERT_EQ(device1.trx_write_func(&device1, rx_timestamp, samples, 10, 1, 0), 10);
+
+    // Partial overlap: timestamp = rx_timestamp + 10 (< sample_count_ = rx_timestamp + 20)
+    // Only indices [10..29] should be sent at timestamps [rx_timestamp + 20 .. rx_timestamp + 40).
+    c16_t tx_samples[30];
+    for (int i = 0; i < 30; i++) {
+      tx_samples[i].r = (int16_t)(100 + i);
+      tx_samples[i].i = (int16_t)(-100 - i);
+    }
+    samples[0] = tx_samples;
+    ASSERT_EQ(device1.trx_write_func(&device1, rx_timestamp + 10, samples, 30, 1, 0), 30);
+
+    // Subsequent aligned write starts right at rx_timestamp + 40
+    c16_t tail_samples[10];
+    for (int i = 0; i < 10; i++) {
+      tail_samples[i].r = (int16_t)(500 + i);
+      tail_samples[i].i = (int16_t)(-500 - i);
+    }
+    samples[0] = tail_samples;
+    ASSERT_EQ(device1.trx_write_func(&device1, rx_timestamp + 40, samples, 10, 1, 0), 10);
+  });
+  std::thread t2([this]() {
+    c16_t rx_zeros[20];
+    c16_t rx_trimmed[20];
+    c16_t rx_tail[10];
+    openair0_timestamp_t ts1, ts2, ts3;
+    void *s1[1] = {rx_zeros};
+    void *s2[1] = {rx_trimmed};
+    void *s3[1] = {rx_tail};
+    ASSERT_EQ(device2.trx_read_func(&device2, &ts1, s1, 20, 1), 20);
+    ASSERT_EQ(device2.trx_read_func(&device2, &ts2, s2, 20, 1), 20);
+    ASSERT_EQ(device2.trx_read_func(&device2, &ts3, s3, 10, 1), 10);
+    for (int i = 0; i < 20; i++) {
+      ASSERT_EQ(rx_zeros[i].r, 0);
+      ASSERT_EQ(rx_zeros[i].i, 0);
+      ASSERT_EQ(rx_trimmed[i].r, 110 + i);
+      ASSERT_EQ(rx_trimmed[i].i, -110 - i);
+    }
+    for (int i = 0; i < 10; i++) {
+      ASSERT_EQ(rx_tail[i].r, 500 + i);
+      ASSERT_EQ(rx_tail[i].i, -500 - i);
+    }
+  });
+  t1.join();
+  t2.join();
+}
+
 TEST(ZMQConvert, RoundTripAllValues)
 {
   // Odd length so both the SIMD body and the scalar tail are exercised
@@ -214,6 +277,64 @@ TEST(ZMQConvert, ScalarTailRoundsAndSaturates)
   convert_samples_avx512_rx(in, out, n, 1.0f);
   for (size_t i = 0; i < n; i++)
     EXPECT_EQ(out[i], expected[i]) << "input " << in[i];
+}
+
+TEST(ZMQAlignTest, RoundsTxAlignmentToPeerBlockBoundary)
+{
+  constexpr size_t block = 2880;
+  constexpr size_t nsamps = 11520;
+  const uint64_t avail_end = 63426ULL * block;
+  const uint64_t cur_pos = 63425ULL * block + 1134ULL;
+
+  zmq_tx_channel tx_ch(nullptr, block);
+  zmq_rx_channel rx_ch(nullptr, 65536);
+  zmq_tx_stream tx_stream;
+  zmq_rx_stream rx_stream;
+  tx_stream.channels_.push_back(&tx_ch);
+  rx_stream.channels_.push_back(&rx_ch);
+  rx_stream.tx_stream_ = &tx_stream;
+
+  tx_stream.start(0);
+  rx_stream.start(0);
+  tx_ch.sample_count_.store(cur_pos);
+  rx_stream.sample_count_ = cur_pos;
+  rx_ch.last_block_samples_.store(block);
+  rx_ch.total_received_.store(avail_end);
+
+  std::vector<c16_t> feed(nsamps, {1, 2});
+  rx_ch.buffer_.push_samples(feed.data(), nsamps);
+
+  std::vector<c16_t> rx_out(nsamps);
+  c16_t *rx_ptrs[1] = {rx_out.data()};
+  uint64_t rx_ts = 0;
+  rx_stream.receive(rx_ptrs, nsamps, &rx_ts);
+  EXPECT_EQ(rx_ts, cur_pos);
+
+  // passed_timestamp = 63429 * 2880 + 1134; avail_end = 63426 * 2880 -> ceil(3*2880+1134 / 2880) = 4 blocks
+  const uint64_t expected_tx_ts = avail_end + 4ULL * block;
+  EXPECT_EQ(tx_ch.sample_count_.load(), expected_tx_ts);
+
+  zmq_msg_t msg;
+  ASSERT_TRUE(tx_ch.pop_message(&msg));
+  EXPECT_EQ(zmq_msg_size(&msg), (expected_tx_ts - cur_pos) * sizeof(cf_t));
+  zmq_msg_close(&msg);
+
+  // Subsequent transmit overlapping [63426*2880 + 1134 .. 63430*2880) trims cleanly to remaining 1134 samples
+  std::vector<c16_t> tx_in(nsamps);
+  for (size_t i = 0; i < nsamps; i++) {
+    tx_in[i].r = static_cast<int16_t>(i);
+    tx_in[i].i = static_cast<int16_t>(-static_cast<int>(i));
+  }
+  c16_t *tx_ptrs[1] = {tx_in.data()};
+  const uint64_t next_tx_start = 63426ULL * block + 1134ULL;
+  tx_stream.transmit(tx_ptrs, nsamps, next_tx_start);
+  EXPECT_EQ(tx_ch.sample_count_.load(), next_tx_start + nsamps);
+
+  ASSERT_TRUE(tx_ch.pop_message(&msg));
+  const size_t expected_tail = (next_tx_start + nsamps) - expected_tx_ts;
+  EXPECT_EQ(expected_tail, 1134ULL);
+  EXPECT_EQ(zmq_msg_size(&msg), expected_tail * sizeof(cf_t));
+  zmq_msg_close(&msg);
 }
 
 TEST_F(ZMQTest, BenchmarkThroughput)

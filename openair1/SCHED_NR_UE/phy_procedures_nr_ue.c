@@ -42,6 +42,7 @@
 #endif
 
 #include "common/utils/LOG/log.h"
+#include <stdatomic.h>
 
 #include "UTIL/OPT/opt.h"
 #include "T.h"
@@ -1153,20 +1154,155 @@ static int pbch_process(PHY_VARS_NR_UE *UE,
 static nr_meas_task_args_t *create_meas_task_args(const UE_nr_rxtx_proc_t *proc, PHY_VARS_NR_UE *ue)
 {
   NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
-  // Extra headroom so that nr_slot_fep() can read all NR_N_SYMBOLS_SSB symbols
-  // when the PSS is detected at the very end of the samples_per_slot_wCP search window
-  uint32_t rxdata_size = fp->samples_per_slot_wCP
-                       + NR_N_SYMBOLS_SSB * (fp->ofdm_symbol_size + fp->nb_prefix_samples);
-  size_t total_size = sizeof(nr_meas_task_args_t) + fp->nb_antennas_rx * rxdata_size * sizeof(c16_t);
+  const int spf = fp->slots_per_frame;
+  const int prev_slot = (proc->nr_slot_rx + spf - 1) % spf;
+  const int prev_frame = (proc->nr_slot_rx == 0) ? ((proc->frame_rx + 1023) % 1024) : proc->frame_rx;
+  const uint32_t prev_offset = get_samples_slot_timestamp(fp, prev_slot);
+  const uint32_t prev_slot_len =
+      (proc->nr_slot_rx == 0) ? (fp->samples_per_frame - prev_offset) : (get_samples_slot_timestamp(fp, proc->nr_slot_rx) - prev_offset);
+  // Extra headroom from the just-received current slot so nr_slot_fep() can read all NR_N_SYMBOLS_SSB symbols
+  // when the PSS is detected anywhere inside prev_slot up to prev_slot_len - 1 (0 blind spots).
+  const uint32_t headroom = NR_N_SYMBOLS_SSB * (fp->ofdm_symbol_size + fp->nb_prefix_samples);
+  const uint32_t rxdata_size = prev_slot_len + headroom;
+  const size_t total_size = sizeof(nr_meas_task_args_t) + fp->nb_antennas_rx * rxdata_size * sizeof(c16_t);
   nr_meas_task_args_t *args = malloc_or_fail(total_size);
   args->proc = *proc;
+  args->proc.frame_rx = prev_frame;
+  args->proc.nr_slot_rx = prev_slot;
   args->ue = ue;
   args->rxdata_size = rxdata_size;
   args->nb_ant = fp->nb_antennas_rx;
-  uint32_t slot_offset = get_samples_slot_timestamp(fp, proc->nr_slot_rx);
-  for (int i = 0; i < fp->nb_antennas_rx; i++)
-    memcpy(args->rxdata_ant + i * rxdata_size, &ue->common_vars.rxdata[i][slot_offset], rxdata_size * sizeof(c16_t));
+  for (int i = 0; i < fp->nb_antennas_rx; i++) {
+    c16_t *dst = args->rxdata_ant + i * rxdata_size;
+    if (proc->nr_slot_rx == 0) {
+      memcpy(dst, &ue->common_vars.rxdata[i][prev_offset], prev_slot_len * sizeof(c16_t));
+      memcpy(dst + prev_slot_len, &ue->common_vars.rxdata[i][0], headroom * sizeof(c16_t));
+    } else {
+      memcpy(dst, &ue->common_vars.rxdata[i][prev_offset], rxdata_size * sizeof(c16_t));
+    }
+  }
   return args;
+}
+
+void nr_ue_meas_neighbor_slots(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc)
+{
+  PHY_NR_MEASUREMENTS *measurements = &ue->measurements;
+  // Wait until at least 1 slot has been received so prev_slot is populated with fresh IQ
+  if (measurements->last_slot < 0) {
+    measurements->last_slot = proc->nr_slot_rx;
+    return;
+  }
+
+  // Measurements on known neighboring cells, at most once per measurement period: TS 38.133 9.2.5.1, the intra-frequency
+  // SSB measurement period is at least 200 ms. Inspected on (prev_frame, prev_slot) which has full 2-slot fresh headroom.
+  const int spf = ue->frame_parms.slots_per_frame;
+  const int prev_slot = (proc->nr_slot_rx + spf - 1) % spf;
+  const int prev_frame = (proc->nr_slot_rx == 0) ? ((proc->frame_rx + 1023) % 1024) : proc->frame_rx;
+  const int cycle = 1024 * spf;
+  const int now = prev_frame * spf + prev_slot;
+  if (!measurements->meas_request_pending
+      && atomic_exchange_explicit(&measurements->reset_meas_cooldown, false, memory_order_acq_rel)) {
+    measurements->last_meas_slot = -1;
+    measurements->meas_sweep_slots = 0;
+    measurements->last_meas_success_slot = -1;
+    for (int cell_idx = 0; cell_idx < NUMBER_OF_NEIGHBORING_CELLS_MAX; cell_idx++) {
+      measurements->neighboring_cell_info[cell_idx].meas_done_in_cycle = false;
+    }
+  }
+
+  const bool meas_period_elapsed =
+      measurements->last_meas_slot < 0 || (now - measurements->last_meas_slot + cycle) % cycle >= NR_UE_MEAS_PERIOD_MS * spf / 10;
+  if (meas_period_elapsed && check_neighboring_cells_task(ue, measurements->meas_request_pending)) {
+    const uint32_t serving_ssb_freq = get_ssb_arfcn(&ue->frame_parms);
+    bool has_known_neighbor = false;
+    bool all_known_measured = true;
+    bool all_have_ssb_slot = true;
+    bool any_needs_this_slot = false;
+
+    for (int cell_idx = 0; cell_idx < NUMBER_OF_NEIGHBORING_CELLS_MAX; cell_idx++) {
+      const fapi_nr_neighboring_cell_t *cell = &ue->nrUE_config.meas_config.nr_neighboring_cell[cell_idx];
+      if (cell->active == 0 || (cell->ssb_freq != 0 && cell->ssb_freq != serving_ssb_freq)
+          || cell->Nid_cell == (uint16_t)-1 || cell->Nid_cell == ue->frame_parms.Nid_cell) {
+        continue;
+      }
+      has_known_neighbor = true;
+      const neighboring_cell_info_t *info = &measurements->neighboring_cell_info[cell_idx];
+      if (!info->meas_done_in_cycle) {
+        all_known_measured = false;
+        const bool slot_unknown = (info->pss_search_length == 0 || info->ssb_slot < 0);
+        if (slot_unknown) {
+          all_have_ssb_slot = false;
+          any_needs_this_slot = true;
+        } else if (info->ssb_slot == prev_slot
+                   && (info->ssb_frame_parity < 0 || info->ssb_frame_parity == (prev_frame & 1))) {
+          any_needs_this_slot = true;
+        }
+      }
+    }
+
+    if (has_known_neighbor) {
+      if (measurements->meas_sweep_slots == 0 && all_known_measured) {
+        all_known_measured = false;
+        any_needs_this_slot = false;
+        all_have_ssb_slot = true;
+        for (int cell_idx = 0; cell_idx < NUMBER_OF_NEIGHBORING_CELLS_MAX; cell_idx++) {
+          measurements->neighboring_cell_info[cell_idx].meas_done_in_cycle = false;
+          const fapi_nr_neighboring_cell_t *cell = &ue->nrUE_config.meas_config.nr_neighboring_cell[cell_idx];
+          if (cell->active == 0 || (cell->ssb_freq != 0 && cell->ssb_freq != serving_ssb_freq)
+              || cell->Nid_cell == (uint16_t)-1 || cell->Nid_cell == ue->frame_parms.Nid_cell) {
+            continue;
+          }
+          const neighboring_cell_info_t *info = &measurements->neighboring_cell_info[cell_idx];
+          const bool slot_unknown = (info->pss_search_length == 0 || info->ssb_slot < 0);
+          if (slot_unknown) {
+            all_have_ssb_slot = false;
+            any_needs_this_slot = true;
+          } else if (info->ssb_slot == prev_slot
+                     && (info->ssb_frame_parity < 0 || info->ssb_frame_parity == (prev_frame & 1))) {
+            any_needs_this_slot = true;
+          }
+        }
+      }
+
+      if ((all_known_measured && all_have_ssb_slot) || measurements->meas_sweep_slots > 2 * spf) {
+        measurements->last_meas_slot =
+            (measurements->last_meas_success_slot >= 0) ? measurements->last_meas_success_slot : now;
+        measurements->meas_sweep_slots = 0;
+        measurements->last_meas_success_slot = -1;
+        for (int cell_idx = 0; cell_idx < NUMBER_OF_NEIGHBORING_CELLS_MAX; cell_idx++) {
+          measurements->neighboring_cell_info[cell_idx].meas_done_in_cycle = false;
+        }
+      } else {
+        if (measurements->meas_sweep_slots == 0) {
+          measurements->last_meas_success_slot = -1;
+        }
+        measurements->meas_sweep_slots++;
+        if (any_needs_this_slot) {
+          measurements->meas_request_pending = true;
+          nr_meas_task_args_t *args = create_meas_task_args(proc, ue);
+          task_t t = {.func = nr_ue_meas_neighboring_cell, .args = args};
+          pushTpool(&get_nrUE_params()->Tpool, t);
+        }
+      }
+    }
+  }
+
+  // Search for unknown neighboring cells across all 2*spf (frame_parity, slot) phases using persistent cursor
+  if (!ue->disable_blind_search && check_neighboring_cells_task(ue, measurements->search_new_cells_pending)) {
+    const int num_phases = 2 * spf;
+    if (measurements->next_blind_phase < 0 || measurements->next_blind_phase >= num_phases) {
+      measurements->next_blind_phase = 0;
+    }
+    const int cur_phase = (prev_frame & 1) * spf + prev_slot;
+    if (cur_phase == measurements->next_blind_phase) {
+      measurements->search_new_cells_pending = true;
+      measurements->next_blind_phase = (measurements->next_blind_phase + 1) % num_phases;
+      nr_meas_task_args_t *args = create_meas_task_args(proc, ue);
+      task_t t = {.func = nr_ue_search_new_neighboring_cell, .args = args};
+      pushTpool(&get_nrUE_params()->Tpool, t);
+    }
+  }
+  measurements->last_slot = proc->nr_slot_rx;
 }
 
 int pbch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_data_t *phy_data)
@@ -1231,38 +1367,6 @@ int pbch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_da
       } // for i
     } // for rsc_id
   } // for gNB_id
-
-  PHY_NR_MEASUREMENTS *measurements = &ue->measurements;
-
-  // Measurements on known neighboring cells, at most once per measurement period: TS 38.133 9.2.5.1, the intra-frequency
-  // SSB measurement period is at least 200 ms
-  const int spf = ue->frame_parms.slots_per_frame;
-  const int cycle = 1024 * spf;
-  const int now = proc->frame_rx * spf + proc->nr_slot_rx;
-  const bool meas_period_elapsed =
-      measurements->last_meas_slot < 0 || (now - measurements->last_meas_slot + cycle) % cycle >= NR_UE_MEAS_PERIOD_MS * spf / 10;
-  if (meas_period_elapsed && check_neighboring_cells_task(ue, measurements->meas_request_pending)) {
-    measurements->meas_request_pending = true;
-    measurements->last_meas_slot = now;
-    nr_meas_task_args_t *args = create_meas_task_args(proc, ue);
-    task_t t = {.func = nr_ue_meas_neighboring_cell, .args = args};
-    pushTpool(&get_nrUE_params()->Tpool, t);
-  }
-
-  // Search for unknown neighboring cells
-  if (!ue->disable_blind_search && proc->frame_rx % 256 == 0 && proc->nr_slot_rx == 0
-      && measurements->last_blind_slot == measurements->last_slot)
-    measurements->last_blind_slot = -1;
-  uint16_t slots_per_frame = ue->frame_parms.slots_per_frame;
-  bool is_meas_slot = proc->frame_rx % 256 == 0 && proc->nr_slot_rx >= CIRCULAR_INC(measurements->last_blind_slot, 1, slots_per_frame);
-  if (!ue->disable_blind_search && is_meas_slot && check_neighboring_cells_task(ue, measurements->search_new_cells_pending)) {
-    measurements->search_new_cells_pending = true;
-    measurements->last_blind_slot = proc->nr_slot_rx;
-    nr_meas_task_args_t *args = create_meas_task_args(proc, ue);
-    task_t t = {.func = nr_ue_search_new_neighboring_cell, .args = args};
-    pushTpool(&get_nrUE_params()->Tpool, t);
-  }
-  measurements->last_slot = proc->nr_slot_rx;
 
   TracyCZoneEnd(ctx);
   return sampleShift;

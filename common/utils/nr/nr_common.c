@@ -90,12 +90,11 @@ static const unsigned short srs_bandwidth_config[C_SRS_NUMBER][B_SRS_NUMBER][2] 
 /** @brief 3GPP TS 38.133 Table 10.1.6.1-1 mapping from dBm to RSRP index */
 uint8_t get_rsrp_index(int rsrp_dBm)
 {
-  int index = rsrp_dBm + 157;
-  if (rsrp_dBm > -44)
-    index = 113;
-  if (rsrp_dBm < -140)
-    index = 16;
-  return (uint8_t)index;
+  if (rsrp_dBm < -156)
+    return 0;
+  if (rsrp_dBm >= -30)
+    return 127;
+  return (uint8_t)(rsrp_dBm + 157);
 }
 
 #define NUM_BW_ENTRIES 15

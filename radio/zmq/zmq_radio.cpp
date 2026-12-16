@@ -144,9 +144,14 @@ static void rx_poll_thread(zmq_rx_channel *chan, size_t i, std::atomic<bool> *po
                                   num_samples_received * 2,
                                   c16_t_to_cf_t_factor);
         size_t overflow = chan->buffer_.push_samples(rx_buffer_c16, num_samples_received);
+        size_t total_pushed = num_samples_received;
         if (rx_buffer_size < received_bytes) {
-          overflow += chan->buffer_.push_zeros((received_bytes - rx_buffer_size) / sizeof(cf_t));
+          const size_t extra_zeros = (received_bytes - rx_buffer_size) / sizeof(cf_t);
+          overflow += chan->buffer_.push_zeros(extra_zeros);
+          total_pushed += extra_zeros;
         }
+        chan->last_block_samples_.store(total_pushed, std::memory_order_release);
+        chan->total_received_.fetch_add(total_pushed, std::memory_order_acq_rel);
         if (overflow) {
           LOG_W(HW, "Overflow on receive\n");
         }
@@ -368,7 +373,13 @@ extern "C" __attribute__((__visibility__("default"))) int device_init(openair0_d
   device->trx_read_func = zmq_read;
   device->type = RFSIMULATOR;
   IS_SOFTMODEM_RFSIM = 1U;
-  openair0_cfg->rx_gain[0] = 0;
+  // Calibrate virtual ZMQ RF front-end so 0 dB ZMQ link maps to ~-60 dBm (RSRP index 97)
+  // and 10 dB attenuation maps to ~-70 dBm (RSRP index 87) inside TS 38.133 [0..127],
+  // preserving linear SNR/SINR 100%.
+  for (int i = 0; i < std::max(1, openair0_cfg->rx_num_channels) && i < 4; ++i) {
+    openair0_cfg->rx_gain[i] = 0;
+    openair0_cfg->rx_gain_offset[i] = -50;
+  }
   device->openair0_cfg = openair0_cfg;
   device->priv = zmq_state;
   device->trx_write_init = zmq_write_init;

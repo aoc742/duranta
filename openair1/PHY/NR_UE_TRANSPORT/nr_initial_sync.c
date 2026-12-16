@@ -236,6 +236,9 @@ bool nr_search_ssb_common(nr_ssb_search_params_t *params)
     int sync_pos = pss_res->pos;
 
     const int ssb_time_offset = sync_pos - params->nb_prefix_samples;
+    if (ssb_time_offset < 0) {
+      continue;
+    }
 
 #ifdef DEBUG_INITIAL_SYNCH
     LOG_I(PHY, "Initial sync : Estimated PSS position %d, Nid2 %d, ssb time offset %d\n", sync_pos, p, ssb_time_offset);
@@ -248,7 +251,7 @@ bool nr_search_ssb_common(nr_ssb_search_params_t *params)
             sync_pos,
             ssb_time_offset,
             params->rxdata_size);
-      return false;
+      continue;
     }
 
     // Apply frequency offset compensation if requested

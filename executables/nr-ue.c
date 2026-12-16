@@ -23,6 +23,7 @@
 #include "openair1/PHY/TOOLS/phy_scope_interface.h"
 #include "instrumentation.h"
 #include "common/utils/threadPool/notified_fifo.h"
+#include "common/config/config_userapi.h"
 #include "actor.h"
 #include "position_interface.h"
 #include "nr_phy_common.h"
@@ -294,6 +295,27 @@ int nr_ue_slot_select(const fapi_nr_config_request_t *cfg, int nr_slot)
   return NR_MIXED_SLOT;
 }
 
+static bool nr_ue_is_zmq_cfg = false;
+static pthread_once_t nr_ue_zmq_cfg_once = PTHREAD_ONCE_INIT;
+
+static void nr_ue_detect_zmq_device_once(void)
+{
+  if (config_get_if() != NULL) {
+    char *devname = NULL;
+    paramdef_t device_params = {"name", NULL, 0, .strptr = &devname, .defstrval = NULL, TYPE_STRING, 0};
+    config_get(config_get_if(), &device_params, 1, "device");
+    if (devname != NULL && strstr(devname, "zmq") != NULL) {
+      nr_ue_is_zmq_cfg = true;
+    }
+  }
+}
+
+static bool nr_ue_is_rfsim_or_zmq(void)
+{
+  pthread_once(&nr_ue_zmq_cfg_once, nr_ue_detect_zmq_device_once);
+  return IS_SOFTMODEM_RFSIM || nr_ue_is_zmq_cfg;
+}
+
 /* txp NULL: nothing is transmitted in the slot, the reorder ring counts the write without adding samples */
 static void RU_write(nr_rxtx_thread_data_t *rxtxD, bool sl_tx_action, c16_t **txp)
 {
@@ -337,7 +359,7 @@ static void RU_write(nr_rxtx_thread_data_t *rxtxD, bool sl_tx_action, c16_t **tx
     }
   }
 
-  if (!IS_SOFTMODEM_RFSIM) {
+  if (!nr_ue_is_rfsim_or_zmq()) {
     uint64_t deadline_us = rxtxD->absolute_deadline_us;
     struct timespec current_time;
     if (clock_gettime(CLOCK_REALTIME, &current_time)) {
@@ -637,6 +659,7 @@ int UE_dl_preprocessing(PHY_VARS_NR_UE *UE,
       }
     }
   }
+  nr_ue_meas_neighbor_slots(UE, proc);
   if (fp->frame_type == FDD || !dl_slot) {
     // good time to print statistics, we don't have to spend time  to decode DCI
     if (proc->frame_rx % 128 == 0) {
@@ -754,9 +777,10 @@ static void readFrame(PHY_VARS_NR_UE *UE, openair0_timestamp_t *timestamp, int d
       rxp[i] = result[i];
   }
 
+  const bool use_lockstep_dummy_write = nr_ue_is_rfsim_or_zmq();
   for (int remain = sz; remain > 0;) {
-    for (int slot_rx = 0; slot_rx < fp->slots_per_subframe; slot_rx++) {
-      int readBlockSize = min(get_samples_per_slot(slot_rx, fp), sz);
+    for (int slot_rx = 0; slot_rx < fp->slots_per_subframe && remain > 0; slot_rx++) {
+      int readBlockSize = min(get_samples_per_slot(slot_rx, fp), remain);
       int tmp = nrue_ru_read(UE, timestamp, (void **)rxp, readBlockSize, fp->nb_antennas_rx);
       UEscopeCopy(UE, ueTimeDomainSamplesBeforeSync, rxp[0], sizeof(c16_t), 1, readBlockSize, 0);
       AssertFatal(readBlockSize == tmp, "read rf board failed %d", tmp);
@@ -764,9 +788,8 @@ static void readFrame(PHY_VARS_NR_UE *UE, openair0_timestamp_t *timestamp, int d
         for (int i = 0; i < fp->nb_antennas_rx; i++)
           rxp[i] += readBlockSize;
       remain -= readBlockSize;
-      if (IS_SOFTMODEM_RFSIM) {
-        int slot_tx = (slot_rx + duration_rx_to_tx) % fp->slots_per_frame;
-        int writeBlockSize = get_samples_per_slot(slot_tx, fp);
+      if (use_lockstep_dummy_write) {
+        int writeBlockSize = readBlockSize;
         int ta = UE->timing_advance + UE->timing_advance_ntn;
         const openair0_timestamp_t writeTimestamp =
             *timestamp + get_samples_slot_duration(fp, slot_rx, duration_rx_to_tx) - UE->N_TA_offset - ta;
@@ -796,13 +819,14 @@ static void syncInFrame(PHY_VARS_NR_UE *UE, openair0_timestamp_t *timestamp, int
 
   LOG_I(PHY, "Resynchronizing RX by %ld samples\n", rx_offset);
 
+  const bool use_lockstep_dummy_write = nr_ue_is_rfsim_or_zmq();
   int size = rx_offset;
   while (size > 0) {
     // Set a maximum transfer size. As we usually read/write single slots, we use the size of slot 0 as maximum here.
     const int unitTransfer = min(get_samples_per_slot(0, fp), size);
     const int res = nrue_ru_read(UE, timestamp, (void **)UE->common_vars.rxdata, unitTransfer, fp->nb_antennas_rx);
     DevAssert(unitTransfer == res);
-    if (IS_SOFTMODEM_RFSIM) {
+    if (use_lockstep_dummy_write) {
       int ta = UE->timing_advance + UE->timing_advance_ntn;
       const openair0_timestamp_t writeTimestamp =
           *timestamp + get_samples_slot_duration(fp, 0, duration_rx_to_tx) - UE->N_TA_offset - ta;

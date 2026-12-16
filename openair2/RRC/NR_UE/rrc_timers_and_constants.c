@@ -3,6 +3,7 @@
  */
 
 #include "openair2/RRC/NR_UE/rrc_proto.h"
+#include "LAYER2/nr_rlc/nr_rlc_oai_api.h"
 #include "executables/softmodem-common.h"
 
 void init_SI_timers(NR_UE_RRC_SI_INFO *SInfo)
@@ -229,6 +230,12 @@ void nr_rrc_handle_timers(NR_UE_RRC_INST_t *rrc)
     // Upon T430 expiry, the UE shall reacquire SIB19 and re-obtain UL-SYNC
     // Spec 38.331 Section 5.2.2.6
     handle_t430_expiry(rrc);
+  }
+
+  if (rrc->is_iab_mt && rrc->iab_ctx.bap_initialized) {
+    rrc->iab_ctx.bap_tick_ms += 10u;
+    nr_rlc_bh_refresh_fc_feedback((int)rrc->ue_id);
+    nr_bap_entity_on_timer_tick_ms(&rrc->iab_ctx.bap_entity, rrc->iab_ctx.bap_tick_ms);
   }
 
   handle_meas_timers(rrc);

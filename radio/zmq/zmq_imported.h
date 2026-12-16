@@ -57,8 +57,15 @@ class zmq_rx_channel {
    overflow_buffer<c16_t> buffer_;
    bool request_sent_;
    std::atomic<bool> stopped_;
+   std::atomic<uint64_t> total_received_{0};
+   std::atomic<size_t> last_block_samples_{0};
    zmq_rx_channel(void *s, uint64_t buffer_size) : socket_(s), buffer_(buffer_size), stopped_(false)
   {
+  }
+  void start(uint64_t init_time)
+  {
+    total_received_.store(init_time, std::memory_order_relaxed);
+    last_block_samples_.store(0, std::memory_order_relaxed);
   }
   void receive(c16_t *samples, size_t nsamps);
   void stop();

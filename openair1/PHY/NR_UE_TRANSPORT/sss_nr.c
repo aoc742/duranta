@@ -206,9 +206,13 @@ sss_detection_result_t rx_sss_nr(nr_sss_params_t *params,
   }
   base_power = sqrt(base_power);
   if (base_power == 0) {
-    LOG_W(PHY, "SSS detection on a null signal skipping it\n");
-    base_power = INT64_MAX;
+    LOG_D(PHY, "SSS detection on a null signal skipping it\n");
+    res.success = false;
+    return res;
   }
+
+  const int64_t scale = (int64_t)SSS_METRIC_FLOOR_NR * INT16_MAX;
+  const int64_t metric_threshold = (base_power > INT64_MAX / scale) ? INT64_MAX : (scale * base_power);
 
   for (int idx = 0; idx < sizeofArray(phase_to_try); idx++) { // phase offset between PSS and SSS
 
@@ -231,29 +235,31 @@ sss_detection_result_t rx_sss_nr(nr_sss_params_t *params,
       }
 #ifdef DEBUG_SSS_NR
       LOG_I(PHY,
-            "(phase,Nid1) (%.02f,%d), metric  %ld/%ld = %ld, max %ld, phase_max %d \n",
+            "(phase,Nid1) (%.02f,%d), metric  %ld/(%ld*%d) = %ld, max %ld, phase_max %d \n",
             angle,
             n1,
             metric,
             base_power,
-            metric / base_power,
-            max_metric / base_power,
+            INT16_MAX,
+            metric / (base_power * INT16_MAX),
+            max_metric / (base_power * INT16_MAX),
             res.phase);
 #endif
     }
     // we try progressively rotation between pss and sss
     // pss and sss are in phase at emission
     // rotation means doppler variation, or very noisy pss detection
-    if (max_metric / base_power >= SSS_METRIC_FLOOR_NR)
+    if (max_metric >= metric_threshold)
       break;
   }
 
-  if (max_metric / base_power < SSS_METRIC_FLOOR_NR) {
+  if (max_metric < metric_threshold) {
     LOG_D(PHY,
-          "Failed to detect SSS after PSS, metric of SSS %ld, threshold to consider SSS valid %d, detected PCI: %d\n",
+          "Failed to detect SSS after PSS, scaled metric of SSS %ld (ratio %ld), threshold %d, candidate PCI: %d\n",
           max_metric,
+          max_metric / (base_power * INT16_MAX),
           SSS_METRIC_FLOOR_NR,
-          res.nid_cell);
+          (Nid1 >= 0) ? (Nid2 + NUMBER_PSS_SEQUENCE * Nid1) : -1);
     res.success = false;
     return res;
   } else {

@@ -88,12 +88,14 @@ typedef struct {
 
 typedef struct {
   int ssb_slot;
+  int ssb_frame_parity;
   int pss_search_start;
   int pss_search_length;
   uint32_t ssb_rsrp;
   int ssb_rsrp_dBm;
   int consec_fail; // Counter for consecutive detection failures
   bool valid_meas;
+  bool meas_done_in_cycle;
 } neighboring_cell_info_t;
 
 typedef struct {
@@ -154,9 +156,13 @@ typedef struct {
   _Atomic(bool) meas_request_pending;
   _Atomic(bool) search_new_cells_pending;
   int last_blind_slot;
+  int next_blind_phase;
   int last_slot;
   /// slot of the frame cycle (frame * slots_per_frame + slot) of the last neighboring cell measurement, -1 if none
   int last_meas_slot;
+  int meas_sweep_slots;
+  int last_meas_success_slot;
+  _Atomic(bool) reset_meas_cooldown;
 } PHY_NR_MEASUREMENTS;
 
 typedef struct {

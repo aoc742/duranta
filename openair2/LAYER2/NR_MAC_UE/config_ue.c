@@ -2087,6 +2087,8 @@ void nr_rrc_mac_config_req_reset(module_id_t module_id, NR_UE_MAC_reset_cause_t 
       reset_mac_inst(mac);
       nr_ue_reset_sync_state(mac, false);
       release_mac_configuration(mac, cause);
+      memset(mac->scheduling_info.bh_lc_table, 0, sizeof(mac->scheduling_info.bh_lc_table));
+      mac->scheduling_info.iab_ext_lcg_enabled = false;
       mac->state = UE_DETACHING;
       break;
     case REJECT:
@@ -2101,6 +2103,8 @@ void nr_rrc_mac_config_req_reset(module_id_t module_id, NR_UE_MAC_reset_cause_t 
           continue;
         asn_sequence_del(&mac->lc_ordered_list, i - 1, 1);
       }
+      memset(mac->scheduling_info.bh_lc_table, 0, sizeof(mac->scheduling_info.bh_lc_table));
+      mac->scheduling_info.iab_ext_lcg_enabled = false;
       release_mac_configuration(mac, cause);
       nr_ue_mac_default_configs(mac);
       break;
@@ -2138,13 +2142,23 @@ bool is_lcid_suspended(NR_UE_MAC_INST_t *mac, int lcid)
 void nr_rrc_mac_resume_rb(module_id_t module_id, bool is_srb, int rb_id)
 {
   NR_UE_MAC_INST_t *mac = get_mac_inst(module_id);
+  if (!mac)
+    return;
   for (int j = 0; j < mac->lc_ordered_list.count; j++) {
     nr_lcordered_info_t *lc = mac->lc_ordered_list.array[j];
     if (is_srb && lc->rb.type == NR_LCID_SRB && lc->rb.choice.srb_id == rb_id)
       lc->rb_suspended = false;
     if (!is_srb && lc->rb.type == NR_LCID_DRB && lc->rb.choice.drb_id == rb_id)
       lc->rb_suspended = false;
+    if (!is_srb && rb_id == 1 && nr_mac_is_bh_elcid((logical_chan_id_t)lc->lcid))
+      lc->rb_suspended = false;
   }
+}
+
+void nr_rrc_mac_resume_bh_lcs(module_id_t module_id)
+{
+  NR_UE_MAC_INST_t *mac = get_mac_inst(module_id);
+  nr_mac_resume_bh_lcs(mac);
 }
 
 static void configure_si_schedulingInfo(NR_UE_MAC_INST_t *mac,
@@ -2257,6 +2271,9 @@ static void nr_mac_start_ra(NR_UE_MAC_INST_t *mac, module_id_t module_id, nr_mac
       LOG_A(NR_MAC, "RA re-establishment: starting cell selection\n");
       fapi_nr_synch_request_t sync_req = {.target_Nid_cell = -1, .ssb_bw_scan = true};
       reset_mac_inst(mac);
+      mac->msg3_C_RNTI = false;
+      if (mac->ra.rach_ConfigDedicated)
+        asn1cFreeStruc(asn_DEF_NR_RACH_ConfigDedicated, mac->ra.rach_ConfigDedicated);
       nr_ue_mac_default_configs(mac);
       nr_ue_reset_sync_state(mac, true);
       release_mac_configuration(mac, RE_ESTABLISHMENT);
@@ -2266,8 +2283,10 @@ static void nr_mac_start_ra(NR_UE_MAC_INST_t *mac, module_id_t module_id, nr_mac
           continue;
         lc->rb_suspended = true;
       }
-      configure_timeAlignmentTimer(&mac->time_alignment_timer, mac->timeAlignmentTimerCommon, mac->current_UL_BWP->scs);
-      nr_ue_send_synch_request(mac, module_id, 0, &sync_req);
+      if (mac->current_UL_BWP)
+        configure_timeAlignmentTimer(&mac->time_alignment_timer, mac->timeAlignmentTimerCommon, mac->current_UL_BWP->scs);
+      if (mac->if_module && mac->if_module->synch_request)
+        nr_ue_send_synch_request(mac, module_id, 0, &sync_req);
       break;
     }
     default:
@@ -2372,6 +2391,10 @@ static void handle_reconfiguration_with_sync(NR_UE_MAC_INST_t *mac,
   mac->ho_source.uplink_frequency = mac->phy_config.config_req.carrier_config.uplink_frequency;
 
   reset_mac_inst(mac);
+  for (int i = 0; i < MAX_NB_SSB; i++) {
+    mac->ssb_measurements[i].ssb_rsrp_dBm = INT_MIN;
+    mac->ssb_measurements[i].ssb_sinr_dB = INT_MIN;
+  }
   mac->crnti = reconfWithSync->newUE_Identity;
   LOG_I(NR_MAC, "Configuring CRNTI %x\n", mac->crnti);
 
@@ -2386,6 +2409,8 @@ static void handle_reconfiguration_with_sync(NR_UE_MAC_INST_t *mac,
     if (rach_ConfigDedicated->ext1 && rach_ConfigDedicated->ext1->cfra_TwoStep_r16)
       is_cfra = true;
     UPDATE_IE(ra->rach_ConfigDedicated, reconfWithSync->rach_ConfigDedicated->choice.uplink, NR_RACH_ConfigDedicated_t);
+  } else if (ra->rach_ConfigDedicated) {
+    asn1cFreeStruc(asn_DEF_NR_RACH_ConfigDedicated, ra->rach_ConfigDedicated);
   }
 
   // in case of CBRA and reconfiguration with sync (handover)
@@ -2421,12 +2446,14 @@ static void handle_reconfiguration_with_sync(NR_UE_MAC_INST_t *mac,
 
   // PHY CONFIG request should be sent, ahead of SYNC request
   // As SYNC request processes the new config
-  mac->if_module->phy_config_request(&mac->phy_config);
+  if (mac->if_module && mac->if_module->phy_config_request)
+    mac->if_module->phy_config_request(&mac->phy_config);
   mac->phy_config.config_req.ntn_config.params_changed = false;
   mac->synch_request.Mod_id = mac->ue_id;
   mac->synch_request.CC_id = cc_idP;
   mac->synch_request.synch_req.target_Nid_cell = mac->physCellId;
-  mac->if_module->synch_request(&mac->synch_request);
+  if (mac->if_module && mac->if_module->synch_request)
+    mac->if_module->synch_request(&mac->synch_request);
 }
 
 static void configure_physicalcellgroup(NR_UE_MAC_INST_t *mac,
@@ -3297,6 +3324,7 @@ void nr_rrc_mac_config_req_cg(module_id_t module_id,
 
   configure_logicalChannelBearer(mac, cell_group_config->rlc_BearerToAddModList, cell_group_config->rlc_BearerToReleaseList);
   configure_iab_bh_channels(mac, cell_group_config);
+  nr_mac_resume_bh_lcs(mac);
 
   if (ue_Capability) {
     mac->uecap_fs_ids = get_feature_set_ids(ue_Capability,
@@ -3316,14 +3344,24 @@ void nr_rrc_mac_config_req_cg(module_id_t module_id,
 void nr_rrc_mac_config_req_meas(module_id_t module_id, const nr_neighbor_cell_info_t *neighbor_cells, int num_neighbors)
 {
   NR_UE_MAC_INST_t *mac = get_mac_inst(module_id);
+  if (!mac)
+    return;
 
-  for (int i = 0; i < num_neighbors && i < NUMBER_OF_NEIGHBORING_CELLS_MAX; i++) {
+  int configured = 0;
+  for (int i = 0; neighbor_cells && i < num_neighbors && i < NUMBER_OF_NEIGHBORING_CELLS_MAX; i++) {
     fapi_nr_neighboring_cell_t *phy_cell = &mac->phy_config.config_req.meas_config.nr_neighboring_cell[i];
     phy_cell->Nid_cell = neighbor_cells[i].Nid_cell;
     phy_cell->Nid_cell_was_configured = phy_cell->Nid_cell == (uint16_t)-1 ? false : true;
     phy_cell->ssb_freq = neighbor_cells[i].ssb_freq;
     phy_cell->active = neighbor_cells[i].active;
+    configured++;
+  }
+  for (int i = configured; i < NUMBER_OF_NEIGHBORING_CELLS_MAX; i++) {
+    memset(&mac->phy_config.config_req.meas_config.nr_neighboring_cell[i],
+           0,
+           sizeof(mac->phy_config.config_req.meas_config.nr_neighboring_cell[i]));
   }
 
-  mac->if_module->phy_config_request(&mac->phy_config);
+  if (mac->if_module && mac->if_module->phy_config_request)
+    mac->if_module->phy_config_request(&mac->phy_config);
 }

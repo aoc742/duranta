@@ -237,6 +237,18 @@ int nr_mac_release_bh_lc(NR_UE_MAC_INST_t *mac, logical_chan_id_t lcid)
   return 0;
 }
 
+void nr_mac_resume_bh_lcs(NR_UE_MAC_INST_t *mac)
+{
+  if (!mac)
+    return;
+  for (int j = 0; j < mac->lc_ordered_list.count; j++) {
+    nr_lcordered_info_t *lc = mac->lc_ordered_list.array[j];
+    if (nr_mac_is_bh_elcid((logical_chan_id_t)lc->lcid)) {
+      lc->rb_suspended = false;
+    }
+  }
+}
+
 static void trigger_regular_bsr(NR_UE_MAC_INST_t *mac, NR_LogicalChannelIdentity_t lcid, bool sr_DelayTimerApplied)
 {
   // Regular BSR trigger

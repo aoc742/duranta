@@ -92,6 +92,7 @@ typedef struct nr_iab_mt_ctx_s {
   nr_bap_entity_t bap_entity;
   nr_bap_tun_t bap_tun;
   nr_bap_entity_callbacks_t bap_cbs;
+  nr_bap_ctrl_event_cbs_t bap_ctrl_cbs;
   nr_bap_ipc_server_t ipc_srv;
   bool bap_initialized;
   bool bap_tun_initialized;
@@ -99,6 +100,8 @@ typedef struct nr_iab_mt_ctx_s {
   bool ip_request_sent;
   bool ipc_initialized;
   bool ipc_mt_ready_published;
+  bool ipc_mt_update_pending;
+  uint64_t bap_tick_ms;
   uint16_t local_bap_address;
   uint16_t donor_bap_address;
   uint16_t peer_bap_address;

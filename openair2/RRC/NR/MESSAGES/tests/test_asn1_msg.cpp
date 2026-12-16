@@ -82,6 +82,11 @@ extern "C" {
 #include "NR_BAP-Parameters-r16.h"
 #include "NR_BAP-Parameters-v1700.h"
 #include "NR_BandNR.h"
+#include "NR_MeasResultServMO.h"
+#include "NR_MeasResultNR.h"
+#include "NR_MeasResultListNR.h"
+#include "NR_MeasurementReport.h"
+#include "NR_MeasurementReport-IEs.h"
 RAN_CONTEXT_t RC;
 #ifdef __cplusplus
 }
@@ -1085,6 +1090,73 @@ TEST(nr_asn1, do_iab_other_information_r16_roundtrip)
   EXPECT_EQ(*req->f1_C_Traffic_NumReq_r16, 1L);
   ASSERT_NE(req->f1_U_Traffic_NumReq_r16, nullptr);
   EXPECT_EQ(*req->f1_U_Traffic_NumReq_r16, 2L);
+  ASN_STRUCT_FREE(asn_DEF_NR_UL_DCCH_Message, dec);
+}
+
+TEST(nr_asn1, do_nr_measurement_report_sa_and_ts38133_rsrp_index)
+{
+  // TS 38.133 Table 10.1.6.1-1 [0..127] bounds & calibration points
+  EXPECT_EQ(get_rsrp_index(-160), 0u);
+  EXPECT_EQ(get_rsrp_index(-157), 0u);
+  EXPECT_EQ(get_rsrp_index(-156), 1u);
+  EXPECT_EQ(get_rsrp_index(-70), 87u);
+  EXPECT_EQ(get_rsrp_index(-60), 97u);
+  EXPECT_GT(get_rsrp_index(-60), get_rsrp_index(-70));
+  EXPECT_EQ(get_rsrp_index(-31), 126u);
+  EXPECT_EQ(get_rsrp_index(-30), 127u);
+  EXPECT_EQ(get_rsrp_index(-10), 127u);
+
+  uint8_t buf[256] = {0};
+  const uint16_t neigh_pcis[2] = {1u, 3u};
+  const int neigh_rsrp[2] = {get_rsrp_index(-60), get_rsrp_index(-75)};
+  const int len = do_nrMeasurementReport_SA(1,
+                                            NR_MeasTriggerQuantityOffset_PR_rsrp,
+                                            true,
+                                            NR_NR_RS_Type_ssb,
+                                            2u,
+                                            get_rsrp_index(-70),
+                                            2,
+                                            neigh_pcis,
+                                            neigh_rsrp,
+                                            buf,
+                                            sizeof(buf));
+  ASSERT_GT(len, 0);
+
+  NR_UL_DCCH_Message_t *dec = nullptr;
+  asn_dec_rval_t r = uper_decode_complete(nullptr, &asn_DEF_NR_UL_DCCH_Message, (void **)&dec, buf, (size_t)len);
+  ASSERT_EQ(r.code, RC_OK);
+  ASSERT_NE(dec, nullptr);
+  ASSERT_EQ(dec->message.present, NR_UL_DCCH_MessageType_PR_c1);
+  ASSERT_EQ(dec->message.choice.c1->present, NR_UL_DCCH_MessageType__c1_PR_measurementReport);
+  NR_MeasurementReport_IEs_t *mr =
+      dec->message.choice.c1->choice.measurementReport->criticalExtensions.choice.measurementReport;
+  ASSERT_NE(mr, nullptr);
+  ASSERT_EQ(mr->measResults.measResultServingMOList.list.count, 1);
+  NR_MeasResultServMO_t *serv_mo = mr->measResults.measResultServingMOList.list.array[0];
+  ASSERT_NE(serv_mo->measResultServingCell.physCellId, nullptr);
+  EXPECT_EQ(*serv_mo->measResultServingCell.physCellId, 2u);
+  ASSERT_NE(serv_mo->measResultServingCell.measResult.cellResults.resultsSSB_Cell, nullptr);
+  ASSERT_NE(serv_mo->measResultServingCell.measResult.cellResults.resultsSSB_Cell->rsrp, nullptr);
+  EXPECT_EQ(*serv_mo->measResultServingCell.measResult.cellResults.resultsSSB_Cell->rsrp, 87u);
+
+  // Best neighbor cell on serving MO must match strongest sorted neighbor (PCI=1, RSRP=97)
+  ASSERT_NE(serv_mo->measResultBestNeighCell, nullptr);
+  ASSERT_NE(serv_mo->measResultBestNeighCell->physCellId, nullptr);
+  EXPECT_EQ(*serv_mo->measResultBestNeighCell->physCellId, 1u);
+  ASSERT_NE(serv_mo->measResultBestNeighCell->measResult.cellResults.resultsSSB_Cell, nullptr);
+  ASSERT_NE(serv_mo->measResultBestNeighCell->measResult.cellResults.resultsSSB_Cell->rsrp, nullptr);
+  EXPECT_EQ(*serv_mo->measResultBestNeighCell->measResult.cellResults.resultsSSB_Cell->rsrp, 97u);
+
+  // Neighbor list
+  ASSERT_NE(mr->measResults.measResultNeighCells, nullptr);
+  ASSERT_EQ(mr->measResults.measResultNeighCells->present, NR_MeasResults__measResultNeighCells_PR_measResultListNR);
+  NR_MeasResultListNR_t *nlist = mr->measResults.measResultNeighCells->choice.measResultListNR;
+  ASSERT_EQ(nlist->list.count, 2);
+  EXPECT_EQ(*nlist->list.array[0]->physCellId, 1u);
+  EXPECT_EQ(*nlist->list.array[0]->measResult.cellResults.resultsSSB_Cell->rsrp, 97u);
+  EXPECT_EQ(*nlist->list.array[1]->physCellId, 3u);
+  EXPECT_EQ(*nlist->list.array[1]->measResult.cellResults.resultsSSB_Cell->rsrp, 82u);
+
   ASN_STRUCT_FREE(asn_DEF_NR_UL_DCCH_Message, dec);
 }
 

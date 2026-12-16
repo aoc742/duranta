@@ -7,6 +7,7 @@
 #include "zmq_imported.h"
 #include "log.h"
 
+#include <algorithm>
 #include "zmq_simd.h"
 
 static constexpr std::chrono::milliseconds TRANSMIT_TS_ALIGN_TIMEOUT = std::chrono::milliseconds(0);
@@ -15,6 +16,20 @@ static constexpr std::chrono::milliseconds RECEIVE_TS_ALIGN_TIMEOUT = std::chron
 void zmq_tx_channel::transmit(c16_t *samples, size_t nsamps, uint64_t timestamp)
 {
   std::scoped_lock lock(transmit_alignment_mutex_);
+
+  if (timestamp < sample_count_) {
+    const size_t overlap = sample_count_ - timestamp;
+    if (overlap >= nsamps) {
+      is_tx_enabled_ = true;
+      transmit_alignment_cvar_.notify_all();
+      return;
+    }
+    if (samples != nullptr) {
+      samples += overlap;
+    }
+    nsamps -= overlap;
+    timestamp += overlap;
+  }
 
   size_t zeros_to_push = 0;
   if (timestamp > sample_count_) {
@@ -32,10 +47,14 @@ void zmq_tx_channel::transmit(c16_t *samples, size_t nsamps, uint64_t timestamp)
       memset(msg_data, 0, zeros_to_push * sizeof(cf_t));
     }
 
-    convert_samples_avx512_tx(reinterpret_cast<float *>(&msg_data[zeros_to_push]),
-                              reinterpret_cast<const int16_t *>(samples),
-                              nsamps * 2,
-                              c16_t_to_cf_t_factor);
+    if (samples != nullptr) {
+      convert_samples_avx512_tx(reinterpret_cast<float *>(&msg_data[zeros_to_push]),
+                                reinterpret_cast<const int16_t *>(samples),
+                                nsamps * 2,
+                                c16_t_to_cf_t_factor);
+    } else if (nsamps > 0) {
+      memset(&msg_data[zeros_to_push], 0, nsamps * sizeof(cf_t));
+    }
 
     std::lock_guard<std::mutex> q_lock(queue_mutex_);
     queue_.push(std::move(msg));
@@ -138,9 +157,20 @@ bool zmq_tx_stream::align(uint64_t timestamp, std::chrono::milliseconds timeout)
 }
 void zmq_tx_stream::transmit(c16_t **samples, size_t nsamps, uint64_t timestamp)
 {
-  bool timestamp_passed = align(timestamp, TRANSMIT_TS_ALIGN_TIMEOUT);
-  if (timestamp_passed) {
+  bool all_fully_passed = !channels_.empty();
+  for (auto &chan : channels_) {
+    if (timestamp + nsamps > chan->sample_count_) {
+      all_fully_passed = false;
+      break;
+    }
+  }
+  if (all_fully_passed) {
     LOG_W(HW, "Error, channel timeout\n");
+    for (auto &chan : channels_) {
+      std::scoped_lock lock(chan->transmit_alignment_mutex_);
+      chan->is_tx_enabled_ = true;
+      chan->transmit_alignment_cvar_.notify_all();
+    }
     return;
   }
   int i = 0;
@@ -152,6 +182,9 @@ void zmq_tx_stream::transmit(c16_t **samples, size_t nsamps, uint64_t timestamp)
 void zmq_rx_stream::start(uint64_t init_time)
 {
   sample_count_ = init_time;
+  for (auto &chan : channels_) {
+    chan->start(init_time);
+  }
 }
 void zmq_rx_stream::stop()
 {
@@ -163,7 +196,17 @@ void zmq_rx_stream::receive(c16_t **samples, size_t nsamps, uint64_t *timestamp)
 {
   *timestamp = sample_count_;
   uint64_t passed_timestamp = sample_count_ + nsamps;
-  tx_stream_->align(passed_timestamp, RECEIVE_TS_ALIGN_TIMEOUT);
+  uint64_t required_tx_ts = passed_timestamp;
+  for (auto chan : channels_) {
+    const uint64_t avail_end = chan->total_received_.load(std::memory_order_acquire);
+    const size_t block = chan->last_block_samples_.load(std::memory_order_acquire);
+    if (passed_timestamp > avail_end && block > 0) {
+      const uint64_t needed = passed_timestamp - avail_end;
+      const uint64_t blocks = (needed + block - 1) / block;
+      required_tx_ts = std::max(required_tx_ts, avail_end + blocks * block);
+    }
+  }
+  tx_stream_->align(required_tx_ts, RECEIVE_TS_ALIGN_TIMEOUT);
   int i = 0;
   for (auto chan : channels_) {
     chan->receive(samples[i++], nsamps);

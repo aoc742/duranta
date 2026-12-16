@@ -199,6 +199,8 @@ int nr_mac_register_bh_lc(NR_UE_MAC_INST_t *mac,
                           uint32_t bucket_size,
                           int sr_id);
 int nr_mac_release_bh_lc(NR_UE_MAC_INST_t *mac, logical_chan_id_t lcid);
+void nr_mac_resume_bh_lcs(NR_UE_MAC_INST_t *mac);
+void nr_rrc_mac_resume_bh_lcs(module_id_t module_id);
 bool *nr_mac_get_lc_data_status_ptr(NR_UE_MAC_CE_INFO *ce, const NR_UE_MAC_INST_t *mac, logical_chan_id_t lcid);
 uint32_t *nr_mac_get_lc_bytes_tot_ptr(uint32_t *lcids_bytes_tot,
                                       uint32_t *bh_lcids_bytes_tot,
