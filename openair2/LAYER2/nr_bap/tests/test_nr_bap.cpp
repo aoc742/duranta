@@ -992,6 +992,181 @@ TEST(nr_bap_entity, periodic_fc_child_peers_and_rewritten_vs_rerouted_counters)
   nr_bap_entity_destroy(&ent);
 }
 
+struct TransitMockCtx {
+  MockEntityCtx base;
+  struct CapturedDuTransit {
+    uint16_t prior_hop;
+    uint16_t ingress_ch;
+    uint16_t next_hop;
+    uint16_t egress_ch;
+    std::vector<uint8_t> pdu;
+  };
+  std::vector<CapturedDuTransit> du_transit;
+};
+
+int mock_tx_du_transit_cb(void *ctx,
+                          uint16_t prior_hop,
+                          uint16_t ingress_ch,
+                          uint16_t next_hop,
+                          uint16_t egress_ch,
+                          const uint8_t *pdu,
+                          size_t pdu_len)
+{
+  auto *t = static_cast<TransitMockCtx *>(ctx);
+  TransitMockCtx::CapturedDuTransit cap;
+  cap.prior_hop = prior_hop;
+  cap.ingress_ch = ingress_ch;
+  cap.next_hop = next_hop;
+  cap.egress_ch = egress_ch;
+  cap.pdu.assign(pdu, pdu + pdu_len);
+  t->du_transit.push_back(std::move(cap));
+  return 0;
+}
+
+TEST(nr_bap_entity, colocated_dl_transit_cb_bypasses_transit_map_and_rewrite)
+{
+  TransitMockCtx ctx;
+  nr_bap_entity_t ent;
+  nr_bap_entity_config_t cfg = make_default_cfg(0x002, NR_BAP_ROLE_IAB_MT);
+  cfg.has_default_ul = true;
+  cfg.default_ul_routing_id = {0x001, 1};
+  cfg.default_ul_next_hop = 0x001;
+  cfg.default_ul_bh_rlc_ch = 1;
+
+  const nr_bap_entity_callbacks_t cbs = {
+      mock_tx_rlc_cb,
+      mock_rx_tun_cb,
+      &kMockCtrlCbs,
+      &ctx,
+      mock_tx_du_transit_cb,
+      nullptr,
+  };
+  ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+
+  // Add a Rel-17 rewrite rule + downstream child route, intentionally WITHOUT any transit_map entry!
+  const nr_bap_rewrite_entry_t rw = {.ingress = {0x050, 2}, .egress = {0x050, 3}, .non_f1_terminating = false, .valid = true};
+  ASSERT_EQ(nr_bap_entity_add_rewrite(&ent, &rw), 0);
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &rw.egress, 0x050), 0);
+
+  uint8_t dl_pdu[7] = {0};
+  const nr_bap_data_hdr_t hdr = {.routing_id = {0x050, 2}};
+  ASSERT_EQ(nr_bap_encode_data_hdr(dl_pdu, &hdr), 0);
+  dl_pdu[3] = 0xde;
+  dl_pdu[4] = 0xad;
+  dl_pdu[5] = 0xbe;
+  dl_pdu[6] = 0xef;
+
+  // Must NOT fail with -ENOENT (no transit map) and MUST hand original un-rewritten PDU to tx_du_transit_cb!
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 0x001, 1, dl_pdu, sizeof(dl_pdu)), 0);
+  ASSERT_EQ(ctx.du_transit.size(), 1u);
+  EXPECT_EQ(ctx.base.tx_pdus.size(), 0u);
+  EXPECT_EQ(ctx.du_transit[0].prior_hop, 0x001u);
+  EXPECT_EQ(ctx.du_transit[0].ingress_ch, 1u);
+  EXPECT_EQ(ctx.du_transit[0].next_hop, 0x050u);
+  EXPECT_EQ(ctx.du_transit[0].egress_ch, 0u);
+  ASSERT_EQ(ctx.du_transit[0].pdu.size(), sizeof(dl_pdu));
+  EXPECT_EQ(memcmp(ctx.du_transit[0].pdu.data(), dl_pdu, sizeof(dl_pdu)), 0);
+
+  // Also test nr_bap_entity_send_transit_pdu() with FC credit check
+  ASSERT_EQ(nr_bap_entity_set_local_bh_rlc_avail_buf_kb(&ent, 1, 128), 0);
+  nr_bap_ctrl_pdu_t fb = {};
+  fb.type = NR_BAP_CTRL_FC_PER_BH_RLC_CH;
+  fb.num_entries = 1;
+  fb.ch_entries[0] = {1, 1};
+  uint8_t fbw[32] = {};
+  size_t fbl = 0;
+  ASSERT_EQ(nr_bap_encode_ctrl_pdu(fbw, sizeof(fbw), &fb, &fbl), 0);
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 0x001, 0, fbw, fbl), 0);
+
+  uint8_t ul_pdu[7] = {0};
+  const nr_bap_data_hdr_t uhdr = {.routing_id = {0x001, 1}};
+  ASSERT_EQ(nr_bap_encode_data_hdr(ul_pdu, &uhdr), 0);
+  ASSERT_EQ(nr_bap_entity_send_transit_pdu(&ent, 0x001, 1, ul_pdu, sizeof(ul_pdu)), 0);
+  ASSERT_EQ(ctx.base.tx_pdus.size(), 1u);
+  EXPECT_EQ(ctx.base.tx_pdus[0].next_hop, 0x001u);
+  EXPECT_EQ(ctx.base.tx_pdus[0].egress_ch, 1u);
+
+  // Second transit PDU throttled (-EAGAIN) once credit drops to 0
+  EXPECT_EQ(nr_bap_entity_send_transit_pdu(&ent, 0x001, 1, ul_pdu, sizeof(ul_pdu)), -EAGAIN);
+
+  nr_bap_entity_destroy(&ent);
+}
+
+TEST(nr_bap_entity, ul_forwarding_with_transit_cb_respects_no_default_ul_and_alt_parent)
+{
+  // 1) has_default_ul == false with tx_du_transit_cb != NULL -> UL parent route with transit_map uses tx_rlc_cb
+  {
+    TransitMockCtx ctx;
+    nr_bap_entity_t ent;
+    nr_bap_entity_config_t cfg = make_default_cfg(0x002, NR_BAP_ROLE_IAB_MT);
+    cfg.has_default_ul = false;
+    cfg.default_ul_next_hop = 0;
+
+    const nr_bap_entity_callbacks_t cbs = {
+        mock_tx_rlc_cb,
+        mock_rx_tun_cb,
+        &kMockCtrlCbs,
+        &ctx,
+        mock_tx_du_transit_cb,
+        nullptr,
+    };
+    ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+
+    const nr_bap_routing_id_t ul_id = {0x001, 1};
+    ASSERT_EQ(nr_bap_entity_add_route(&ent, &ul_id, 0x001), 0);
+    const nr_bap_transit_map_entry_t tmap = {NR_BAP_INVALID_ADDRESS, false, 0, 0x001, 7, true};
+    ASSERT_EQ(nr_bap_entity_add_transit_map(&ent, &tmap), 0);
+
+    uint8_t ul_pdu[7] = {0};
+    const nr_bap_data_hdr_t uhdr = {.routing_id = ul_id};
+    ASSERT_EQ(nr_bap_encode_data_hdr(ul_pdu, &uhdr), 0);
+    ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 0x002, 0, ul_pdu, sizeof(ul_pdu)), 0);
+
+    EXPECT_EQ(ctx.du_transit.size(), 0u);
+    ASSERT_EQ(ctx.base.tx_pdus.size(), 1u);
+    EXPECT_EQ(ctx.base.tx_pdus[0].next_hop, 0x001u);
+    EXPECT_EQ(ctx.base.tx_pdus[0].egress_ch, 7u);
+    nr_bap_entity_destroy(&ent);
+  }
+
+  // 2) has_default_ul == true (default_ul_next_hop = 0x001), alternate UL parent 0x005 in transit_map -> uses tx_rlc_cb
+  {
+    TransitMockCtx ctx;
+    nr_bap_entity_t ent;
+    nr_bap_entity_config_t cfg = make_default_cfg(0x002, NR_BAP_ROLE_IAB_MT);
+    cfg.has_default_ul = true;
+    cfg.default_ul_routing_id = {0x001, 1};
+    cfg.default_ul_next_hop = 0x001;
+    cfg.default_ul_bh_rlc_ch = 1;
+
+    const nr_bap_entity_callbacks_t cbs = {
+        mock_tx_rlc_cb,
+        mock_rx_tun_cb,
+        &kMockCtrlCbs,
+        &ctx,
+        mock_tx_du_transit_cb,
+        nullptr,
+    };
+    ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+
+    const nr_bap_routing_id_t alt_ul_id = {0x001, 2};
+    ASSERT_EQ(nr_bap_entity_add_route(&ent, &alt_ul_id, 0x005), 0);
+    const nr_bap_transit_map_entry_t alt_tmap = {NR_BAP_INVALID_ADDRESS, false, 0, 0x005, 11, true};
+    ASSERT_EQ(nr_bap_entity_add_transit_map(&ent, &alt_tmap), 0);
+
+    uint8_t ul_pdu[7] = {0};
+    const nr_bap_data_hdr_t uhdr = {.routing_id = alt_ul_id};
+    ASSERT_EQ(nr_bap_encode_data_hdr(ul_pdu, &uhdr), 0);
+    ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 0x050, 3, ul_pdu, sizeof(ul_pdu)), 0);
+
+    EXPECT_EQ(ctx.du_transit.size(), 0u);
+    ASSERT_EQ(ctx.base.tx_pdus.size(), 1u);
+    EXPECT_EQ(ctx.base.tx_pdus[0].next_hop, 0x005u);
+    EXPECT_EQ(ctx.base.tx_pdus[0].egress_ch, 11u);
+    nr_bap_entity_destroy(&ent);
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv)

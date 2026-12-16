@@ -28,6 +28,14 @@ typedef struct {
   void (*rx_tun_cb)(void *ctx, const uint8_t *sdu, size_t sdu_len);
   const nr_bap_ctrl_event_cbs_t *ctrl_cbs;
   void *ctx;
+  int (*tx_du_transit_cb)(void *ctx,
+                          uint16_t prior_hop,
+                          uint16_t ingress_ch,
+                          uint16_t next_hop,
+                          uint16_t egress_ch,
+                          const uint8_t *pdu,
+                          size_t pdu_len);
+  void (*on_local_bh_rlf)(void *ctx, uint16_t peer_bap_addr, bool has_alt_parent);
 } nr_bap_entity_callbacks_t;
 
 typedef struct {
@@ -140,6 +148,11 @@ int nr_bap_entity_handle_rx_pdu(nr_bap_entity_t *ent,
                                 uint16_t ingress_ch,
                                 const uint8_t *pdu,
                                 size_t pdu_len);
+int nr_bap_entity_send_transit_pdu(nr_bap_entity_t *ent,
+                                   uint16_t next_hop,
+                                   uint16_t egress_ch,
+                                   const uint8_t *pdu,
+                                   size_t pdu_len);
 
 int nr_bap_entity_send_fc_polling(nr_bap_entity_t *ent, uint16_t peer);
 int nr_bap_entity_trigger_bh_rlf(nr_bap_entity_t *ent, uint16_t peer);

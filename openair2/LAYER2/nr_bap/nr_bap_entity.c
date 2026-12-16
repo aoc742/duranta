@@ -46,6 +46,28 @@ static bool is_child_peer_locked(const nr_bap_entity_t *ent, uint16_t addr)
   return false;
 }
 
+static bool has_explicit_transit_mapping_locked(const nr_bap_transit_map_table_t *tbl,
+                                                bool has_prior_hop,
+                                                uint16_t prior_hop,
+                                                uint16_t ingress_ch,
+                                                uint16_t next_hop)
+{
+  for (size_t i = 0; i < tbl->num_entries; ++i) {
+    const nr_bap_transit_map_entry_t *e = &tbl->entries[i];
+    if (!e->valid || e->next_hop != next_hop) {
+      continue;
+    }
+    if (e->prior_hop != NR_BAP_INVALID_ADDRESS && (!has_prior_hop || e->prior_hop != prior_hop)) {
+      continue;
+    }
+    if (e->has_ingress_ch && e->ingress_ch != ingress_ch) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 static bool has_alternate_up_parent_path_locked(const nr_bap_entity_t *ent, uint16_t failed_peer)
 {
   uint16_t excluded[NR_BAP_MAX_CHILD_PEERS + 1];
@@ -600,6 +622,23 @@ int nr_bap_entity_handle_rx_pdu(nr_bap_entity_t *ent,
       return -EHOSTUNREACH;
     }
 
+    if (ent->cbs.tx_du_transit_cb != NULL
+        && (is_child_peer_locked(ent, act.next_hop)
+            || (ent->cfg.has_default_ul && act.next_hop != ent->cfg.default_ul_next_hop
+                && (!nr_bap_is_valid_address(prior_hop) || prior_hop != ent->cfg.local_bap_address)
+                && !has_explicit_transit_mapping_locked(&ent->transit_map,
+                                                        nr_bap_is_valid_address(prior_hop),
+                                                        prior_hop,
+                                                        ingress_ch,
+                                                        act.next_hop)))) {
+      int (*transit_cb)(void *, uint16_t, uint16_t, uint16_t, uint16_t, const uint8_t *, size_t) =
+          ent->cbs.tx_du_transit_cb;
+      ent->stats.forwarded_pdus++;
+      cb_ctx = ent->cbs.ctx;
+      pthread_mutex_unlock(&ent->lock);
+      return transit_cb(cb_ctx, prior_hop, ingress_ch, act.next_hop, 0, pdu, pdu_len);
+    }
+
     if (nr_bap_transit_map_lookup(&ent->transit_map,
                                   nr_bap_is_valid_address(prior_hop),
                                   prior_hop,
@@ -816,6 +855,60 @@ int nr_bap_entity_handle_rx_pdu(nr_bap_entity_t *ent,
   return 0;
 }
 
+int nr_bap_entity_send_transit_pdu(nr_bap_entity_t *ent,
+                                   uint16_t next_hop,
+                                   uint16_t egress_ch,
+                                   const uint8_t *pdu,
+                                   size_t pdu_len)
+{
+  if (ent == NULL || pdu == NULL || pdu_len == 0 || pdu_len > NR_BAP_MAX_PDU_BUF || !nr_bap_is_valid_address(next_hop)) {
+    return -EINVAL;
+  }
+
+  const int pdu_kind = nr_bap_is_data_pdu(pdu, pdu_len);
+  if (pdu_kind < 0) {
+    return -EINVAL;
+  }
+
+  nr_bap_data_hdr_t hdr;
+  memset(&hdr, 0, sizeof(hdr));
+  if (pdu_kind == 1) {
+    const int drc = nr_bap_decode_data_hdr(pdu, pdu_len, &hdr);
+    if (drc != 0) {
+      return drc;
+    }
+  }
+
+  int (*tx_cb)(void *, uint16_t, uint16_t, const uint8_t *, size_t) = NULL;
+  void *cb_ctx = NULL;
+
+  pthread_mutex_lock(&ent->lock);
+  if (!nr_bap_routing_is_link_up(&ent->routing, next_hop)) {
+    ent->stats.dropped_no_route++;
+    pthread_mutex_unlock(&ent->lock);
+    return -EHOSTUNREACH;
+  }
+  if (pdu_kind == 1) {
+    if (is_tx_throttled_locked(ent, next_hop, egress_ch, &hdr.routing_id)) {
+      ent->stats.fc_throttled_pdus++;
+      pthread_mutex_unlock(&ent->lock);
+      return -EAGAIN;
+    }
+    consume_tx_credit_locked(ent, next_hop, egress_ch, &hdr.routing_id, pdu_len);
+    ent->stats.forwarded_pdus++;
+  } else {
+    ent->stats.tx_ctrl_pdus++;
+  }
+  tx_cb = ent->cbs.tx_rlc_cb;
+  cb_ctx = ent->cbs.ctx;
+  pthread_mutex_unlock(&ent->lock);
+
+  if (tx_cb != NULL) {
+    return tx_cb(cb_ctx, next_hop, egress_ch, pdu, pdu_len);
+  }
+  return 0;
+}
+
 int nr_bap_entity_send_fc_polling(nr_bap_entity_t *ent, uint16_t peer)
 {
   if (ent == NULL || !nr_bap_is_valid_address(peer)) {
@@ -848,11 +941,14 @@ int nr_bap_entity_trigger_bh_rlf(nr_bap_entity_t *ent, uint16_t peer)
   uint16_t children[NR_BAP_MAX_CHILD_PEERS];
   size_t num_children = 0;
   int (*tx_cb)(void *, uint16_t, uint16_t, const uint8_t *, size_t) = NULL;
+  void (*local_rlf_cb)(void *, uint16_t, bool) = NULL;
   void *cb_ctx = NULL;
   uint16_t ctrl_ch = 0;
+  bool has_alt_parent = false;
 
   pthread_mutex_lock(&ent->lock);
   nr_bap_routing_set_link_state(&ent->routing, peer, false);
+  has_alt_parent = has_alternate_up_parent_path_locked(ent, peer);
   nr_bap_peer_state_t *ps = get_or_create_peer_state(ent, peer);
   if (ps != NULL) {
     ps->state = NR_BAP_BH_RLF_DETECTED;
@@ -865,6 +961,7 @@ int nr_bap_entity_trigger_bh_rlf(nr_bap_entity_t *ent, uint16_t peer)
     memcpy(children, ent->child_peers, num_children * sizeof(uint16_t));
   }
   tx_cb = ent->cbs.tx_rlc_cb;
+  local_rlf_cb = ent->cbs.on_local_bh_rlf;
   cb_ctx = ent->cbs.ctx;
   ctrl_ch = ent->cfg.bap_ctrl_pdu_ch;
   ent->stats.tx_ctrl_pdus += num_children;
@@ -872,6 +969,10 @@ int nr_bap_entity_trigger_bh_rlf(nr_bap_entity_t *ent, uint16_t peer)
 
   if (g_log != NULL) {
     LOG_W(BAP, "BH RLF detected on peer BAP 0x%03x (notifying %zu child peers)\n", peer, num_children);
+  }
+
+  if (local_rlf_cb != NULL) {
+    local_rlf_cb(cb_ctx, peer, has_alt_parent);
   }
 
   const uint8_t wire = (uint8_t)(NR_BAP_CTRL_BH_RLF_INDICATION << 3);
