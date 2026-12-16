@@ -83,6 +83,10 @@ typedef struct {
   /* Active PDU sessions for PDU session status IE (TS 24.501 8.2.16.3 / 9.11.3.44) */
   uint8_t psi_status[MAX_NUM_PSI]; /* index 0 is spare */
   nas_ue_pdu_tun_t pdu_tun[MAX_NUM_PSI];
+  /* 3GPP Rel-16/17/18 IAB-MT / mIAB-MT mode flags (TS 38.300 / TS 24.501) */
+  bool is_iab_mt;
+  bool is_miab_mt;
+  bool allow_nas_pdu_session;
 } nr_ue_nas_t;
 
 nr_ue_nas_t *get_ue_nas_info(module_id_t module_id);
@@ -94,5 +98,8 @@ void nas_init_nrue(int num_ues);
 int nas_itti_kgnb_refresh_req(instance_t instance, const uint8_t kgnb[32]);
 void request_pdusession(nr_ue_nas_t *nas, const pdu_session_config_t *pdu);
 nr_ue_nas_t *get_nr_ue_nas_info(int ue_inst);
+void nas_set_iab_mt_mode(module_id_t module_id, bool is_iab_mt, bool is_miab_mt, bool allow_nas_pdu_session);
+bool nas_should_request_pdu_session(const nr_ue_nas_t *nas);
+void nas_handle_registration_accept_msg(nr_ue_nas_t *nas, const uint8_t *pdu_buffer, uint32_t msg_length);
 
 #endif /* __NR_NAS_MSG_SIM_H__*/

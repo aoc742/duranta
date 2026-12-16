@@ -1842,6 +1842,10 @@ static const pdu_session_config_t *get_pdu_session_config(const uicc_t *uicc, in
  */
 static void handle_pdu_session_accept(nr_ue_nas_t *nas, uint8_t *pdu_buffer, uint32_t msg_length)
 {
+  if (nas->is_iab_mt && !nas->allow_nas_pdu_session) {
+    LOG_W(NAS, "IAB-MT: ignoring PDU Session Establishment Accept (oaitun_ue1 creation suppressed)\n");
+    return;
+  }
   pdu_session_establishment_accept_msg_t msg = {0};
   int size = 0;
   int decoded = 0;
@@ -2561,18 +2565,23 @@ static void handle_registration_accept(nr_ue_nas_t *nas, const uint8_t *pdu_buff
     send_nas_uplink_data_req(nas, &initialNasMsg);
     LOG_I(NAS, "Send NAS_UPLINK_DATA_REQ message(RegistrationComplete)\n");
   }
-  if (nas->uicc->n_pdu_sessions == 0)
-    LOG_W(SIM, "no PDU sessions to request configured\n");
-  for (const pdu_session_config_t *pdu = nas->uicc->pdu_sessions; pdu < nas->uicc->pdu_sessions + nas->uicc->n_pdu_sessions; ++pdu) {
-    if (get_user_nssai_idx(pdu->nssai, msg.nas_allowed_nssai) < 0) {
-      LOG_E(NAS,
-            "PDU session ID %d NSSAI %d.%d: mismatch for allowed NSSAI. Couldn't request PDU session.\n",
-            pdu->id,
-            pdu->nssai.sst,
-            pdu->nssai.sd);
-    } else {
-      LOG_I(NAS, "requested PDU session ID %d type %d NSSAI %d.%d DNN %s\n", pdu->id, pdu->type, pdu->nssai.sst, pdu->nssai.sd, pdu->dnn);
-      request_pdusession(nas, pdu);
+  if (!nas_should_request_pdu_session(nas)) {
+    LOG_I(NAS,
+          "IAB-MT: 5GS Registration complete; suppressing NAS PDU Session Establishment and oaitun_ue1 creation\n");
+  } else {
+    if (nas->uicc->n_pdu_sessions == 0)
+      LOG_W(SIM, "no PDU sessions to request configured\n");
+    for (const pdu_session_config_t *pdu = nas->uicc->pdu_sessions; pdu < nas->uicc->pdu_sessions + nas->uicc->n_pdu_sessions; ++pdu) {
+      if (get_user_nssai_idx(pdu->nssai, msg.nas_allowed_nssai) < 0) {
+        LOG_E(NAS,
+              "PDU session ID %d NSSAI %d.%d: mismatch for allowed NSSAI. Couldn't request PDU session.\n",
+              pdu->id,
+              pdu->nssai.sst,
+              pdu->nssai.sd);
+      } else {
+        LOG_I(NAS, "requested PDU session ID %d type %d NSSAI %d.%d DNN %s\n", pdu->id, pdu->type, pdu->nssai.sst, pdu->nssai.sd, pdu->dnn);
+        request_pdusession(nas, pdu);
+      }
     }
   }
   // Free local message after processing
@@ -2866,6 +2875,10 @@ void *nas_nrue(void *args_p)
       }
 
       case NAS_PDU_SESSION_REQ: {
+        if (!nas_should_request_pdu_session(nas)) {
+          LOG_W(NAS, "IAB-MT: ignoring NAS_PDU_SESSION_REQ (PDU session establishment suppressed)\n");
+          break;
+        }
         as_nas_info_t pduEstablishMsg = {0};
         nas_pdu_session_req_t *pduReq = &NAS_PDU_SESSION_REQ(msg_p);
         generatePduSessionEstablishRequest(nas, &pduEstablishMsg, pduReq);
@@ -3082,6 +3095,26 @@ void *nas_nrue(void *args_p)
     AssertFatal(result == EXIT_SUCCESS, "Failed to free memory (%d)!\n", result);
   }
   return NULL;
+}
+
+void nas_set_iab_mt_mode(module_id_t module_id, bool is_iab_mt, bool is_miab_mt, bool allow_nas_pdu_session)
+{
+  nr_ue_nas_t *nas = get_ue_nas_info(module_id);
+  nas->is_miab_mt = is_miab_mt;
+  nas->is_iab_mt = is_iab_mt || is_miab_mt;
+  nas->allow_nas_pdu_session = allow_nas_pdu_session;
+}
+
+bool nas_should_request_pdu_session(const nr_ue_nas_t *nas)
+{
+  if (!nas)
+    return false;
+  return !(nas->is_iab_mt && !nas->allow_nas_pdu_session);
+}
+
+void nas_handle_registration_accept_msg(nr_ue_nas_t *nas, const uint8_t *pdu_buffer, uint32_t msg_length)
+{
+  handle_registration_accept(nas, pdu_buffer, msg_length);
 }
 
 void nas_init_nrue(int num_ues) {
