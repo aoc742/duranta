@@ -138,10 +138,12 @@ static void get_options(configmodule_interface_t *cfg)
   int iab_mt_cfg = 0;
   int miab_mt_cfg = 0;
   int iab_allow_nas_cfg = 0;
+  char *iab_ipc_uds_cfg = NULL;
   paramdef_t libcfg_iab_params[] = {
       {"iab_mt", NULL, PARAMFLAG_BOOL, .iptr = &iab_mt_cfg, .defintval = 0, TYPE_INT, 0},
       {"miab_mt", NULL, PARAMFLAG_BOOL, .iptr = &miab_mt_cfg, .defintval = 0, TYPE_INT, 0},
       {"iab_allow_nas_pdu_session", NULL, PARAMFLAG_BOOL, .iptr = &iab_allow_nas_cfg, .defintval = 0, TYPE_INT, 0},
+      {"iab_ipc_uds_path", NULL, 0, .strptr = &iab_ipc_uds_cfg, .defstrval = NULL, TYPE_STRING, 0},
   };
   config_get(cfg, libcfg_iab_params, sizeofArray(libcfg_iab_params), NULL);
 
@@ -150,6 +152,13 @@ static void get_options(configmodule_interface_t *cfg)
   nrUE_params.iab_allow_nas_pdu_session = (nrUE_params.iab_allow_nas_pdu_session || iab_allow_nas_cfg) ? 1 : 0;
   if (nrUE_params.miab_mt_mode) {
     nrUE_params.iab_mt_mode = 1;
+  }
+  if (nrUE_params.iab_ipc_uds_path == NULL) {
+    if (iab_ipc_uds_cfg != NULL) {
+      nrUE_params.iab_ipc_uds_path = iab_ipc_uds_cfg;
+    } else if (nrUE_params.iab_mt_mode) {
+      nrUE_params.iab_ipc_uds_path = strdup("/run/iab-ipc/iab_ctrl.sock");
+    }
   }
 }
 
@@ -316,6 +325,7 @@ int main(int argc, char **argv)
                            get_nrUE_params()->iab_mt_mode != 0,
                            get_nrUE_params()->miab_mt_mode != 0,
                            get_nrUE_params()->iab_allow_nas_pdu_session != 0);
+    nr_rrc_set_iab_ipc_uds_path(inst, get_nrUE_params()->iab_ipc_uds_path);
   }
 
   // start time manager with some reasonable default for the running mode
@@ -492,6 +502,10 @@ int main(int argc, char **argv)
   }
 
   nrue_ru_end();
+
+  for (int inst = 0; inst < NB_UE_INST; inst++) {
+    nr_rrc_iab_teardown(get_NR_UE_rrc_inst(inst));
+  }
 
   free_nrLDPC_coding_interface(&nrLDPC_coding_interface);
 

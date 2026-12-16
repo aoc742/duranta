@@ -41,6 +41,7 @@ extern uint16_t ue_id_g;
 #define  CONFIG_HLP_IAB_MT                "Enable 3GPP Rel-16/17/18 IAB-MT mode (default 0)\n"
 #define  CONFIG_HLP_MIAB_MT               "Enable 3GPP Rel-18 Mobile IAB-MT mode (implies --iab-mt, default 0)\n"
 #define  CONFIG_HLP_IAB_ALLOW_NAS_PDU     "Allow NAS PDU Session Establishment and oaitun_ue1 in IAB-MT mode (default 0)\n"
+#define  CONFIG_HLP_IAB_IPC_UDS           "Unix domain control socket path for colocated IAB-MT <-> IAB-DU IPC (default /run/iab-ipc/iab_ctrl.sock when --iab-mt enabled)\n"
 
 /***************************************************************************************************************************************/
 /* command line options definitions, CMDLINE_XXXX_DESC macros are used to initialize paramdef_t arrays which are then used as argument
@@ -100,6 +101,7 @@ extern uint16_t ue_id_g;
   {"iab-mt",                       CONFIG_HLP_IAB_MT,          PARAMFLAG_BOOL,  .iptr=&nrUE_params.iab_mt_mode,             .defintval=0,      TYPE_INT,      0}, \
   {"miab-mt",                      CONFIG_HLP_MIAB_MT,         PARAMFLAG_BOOL,  .iptr=&nrUE_params.miab_mt_mode,            .defintval=0,      TYPE_INT,      0}, \
   {"iab-allow-nas-pdu-session",    CONFIG_HLP_IAB_ALLOW_NAS_PDU, PARAMFLAG_BOOL, .iptr=&nrUE_params.iab_allow_nas_pdu_session, .defintval=0,   TYPE_INT,      0}, \
+  {"iab-ipc-uds",                  CONFIG_HLP_IAB_IPC_UDS,     0,               .strptr=&nrUE_params.iab_ipc_uds_path,        .defstrval=NULL,   TYPE_STRING,   0}, \
 }
 // clang-format on
 
@@ -152,6 +154,7 @@ typedef struct {
   int iab_mt_mode;
   int miab_mt_mode;
   int iab_allow_nas_pdu_session;
+  char *iab_ipc_uds_path;
 } nrUE_params_t;
 extern uint64_t get_nrUE_optmask(void);
 extern uint64_t set_nrUE_optmask(uint64_t bitmask);

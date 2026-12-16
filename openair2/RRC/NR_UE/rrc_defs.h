@@ -44,6 +44,7 @@
 #include "notified_fifo.h"
 #include "RRC/NR_UE/nr_mac_rrc_types.h"
 #include "LAYER2/nr_bap/nr_bap_entity.h"
+#include "LAYER2/nr_bap/nr_bap_ipc.h"
 #include "LAYER2/nr_bap/nr_bap_tun.h"
 
 #define NB_CNX_UE 2//MAX_MANAGED_RG_PER_MOBILE
@@ -91,17 +92,28 @@ typedef struct nr_iab_mt_ctx_s {
   nr_bap_entity_t bap_entity;
   nr_bap_tun_t bap_tun;
   nr_bap_entity_callbacks_t bap_cbs;
+  nr_bap_ipc_server_t ipc_srv;
   bool bap_initialized;
   bool bap_tun_initialized;
   bool bap_address_configured;
   bool ip_request_sent;
+  bool ipc_initialized;
+  bool ipc_mt_ready_published;
   uint16_t local_bap_address;
+  uint16_t donor_bap_address;
   uint16_t peer_bap_address;
   uint16_t default_ul_bh_rlc_ch;
+  bool has_f1c_ipv4;
+  bool has_f1u_ipv4;
+  uint32_t f1c_ipv4_be;
+  uint32_t f1u_ipv4_be;
+  char ipc_uds_path[IAB_IPC_UDS_PATH_MAX];
   nr_iab_bh_ch_map_t bh_ch_map[NR_RRC_MAX_BH_RLC_CH];
   nr_iab_resource_cfg_entry_t iab_resources[NR_RRC_MAX_IAB_RESOURCE_CFGS];
   nr_iab_ip_addr_entry_t ip_addrs[NR_BAP_TUN_MAX_ADDRS];
 } nr_iab_mt_ctx_t;
+
+void nr_rrc_set_iab_ipc_uds_path(instance_t instance, const char *uds_path);
 typedef struct OAI_NR_UECapability_s {
   uint8_t sdu[MAX_UE_NR_CAPABILITY_SIZE];
   uint16_t sdu_size;
