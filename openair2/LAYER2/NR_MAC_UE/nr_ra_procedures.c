@@ -1038,6 +1038,7 @@ void nr_ra_succeeded(NR_UE_MAC_INST_t *mac, const frame_t frame, const int slot)
 
   ra->RA_active = false;
   mac->msg3_C_RNTI = false;
+  mac->sr_fallback_ra_triggered = false;
   ra->ra_state = nrRA_SUCCEEDED;
   mac->state = UE_CONNECTED;
   free_and_zero(ra->Msg3_buffer);
@@ -1069,6 +1070,7 @@ void nr_ra_contention_resolution_failed(NR_UE_MAC_INST_t *mac)
   prach_resources->preamble_tx_counter++;
   if (prach_resources->preamble_tx_counter == ra->preambleTransMax + 1) {
     // indicate a Random Access problem to upper layers
+    mac->sr_fallback_ra_triggered = false;
     nr_mac_rrc_ra_ind(mac->ue_id, false);
   } else {
     // TODO handle msgA-TransMax (go back to 4-step if the threshold is reached)
@@ -1088,6 +1090,7 @@ void nr_rar_not_successful(NR_UE_MAC_INST_t *mac)
     if (ra->ra_type == RA_2_STEP) {
       AssertFatal(false, "Fallback to 4-Step RA not implemented\n");
     }
+    mac->sr_fallback_ra_triggered = false;
     // if the Random Access Preamble is transmitted on the SpCell
     // TODO to be verified, this means SA if I'm not mistaken
     if (IS_SA_MODE(get_softmodem_params())) {

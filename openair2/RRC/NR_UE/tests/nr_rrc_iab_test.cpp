@@ -48,6 +48,7 @@ extern "C" {
 #include "NR_IAB-ResourceConfig-r17.h"
 #include "NR_IABOtherInformation-r16-IEs.h"
 #include "NR_IABOtherInformation-r16.h"
+#include "NR_LogicalChannelConfig.h"
 #include "NR_PLMN-Identity.h"
 #include "NR_PLMN-IdentityInfo.h"
 #include "NR_RRCReconfiguration-IEs.h"
@@ -870,6 +871,126 @@ TEST_F(DurantaIabM2Test, Defect4BapZeroAddressAndLiveReconfigPreservesRoutes)
   EXPECT_FALSE(rrc_->iab_ctx.bap_address_configured);
   EXPECT_FALSE(rrc_->iab_ctx.bap_initialized);
   EXPECT_FALSE(rrc_->iab_ctx.bap_tun_initialized);
+}
+
+/*
+ * M4-4: BH-RLC-ChannelConfig with schedulingRequestID = 0 populates sr_id = 0 in MAC BH-LC list,
+ * and absent schedulingRequestID populates sr_id = -1.
+ */
+TEST_F(DurantaIabM2Test, BhRlcSchedulingRequestIdPopulatesMacSrId)
+{
+  nr_rrc_set_iab_mt_mode(0, true, false, false);
+
+  NR_CellGroupConfig_t *cg = (NR_CellGroupConfig_t *)calloc_or_fail(1, sizeof(NR_CellGroupConfig_t));
+  cg->cellGroupId = 0;
+  const uint8_t mt_bap_addr[2] = {0x0a, 0x80};    /* 0x02a */
+  const uint8_t donor_bap_addr[2] = {0x00, 0x40}; /* 0x001 */
+  const uint8_t path_id[2] = {0x00, 0x00};        /* 0x000 */
+  const uint8_t ch1_bytes[2] = {0x00, 0x01};      /* ch_id = 1 */
+  const uint8_t ch2_bytes[2] = {0x00, 0x02};      /* ch_id = 2 */
+
+  cg->ext2 = (decltype(cg->ext2))calloc_or_fail(1, sizeof(*cg->ext2));
+  cg->ext2->bap_Address_r16 = (BIT_STRING_t *)calloc_or_fail(1, sizeof(BIT_STRING_t));
+  init_bit_string(cg->ext2->bap_Address_r16, mt_bap_addr, sizeof(mt_bap_addr), 6);
+  cg->ext2->bh_RLC_ChannelToAddModList_r16 =
+      (decltype(cg->ext2->bh_RLC_ChannelToAddModList_r16))calloc_or_fail(
+          1, sizeof(*cg->ext2->bh_RLC_ChannelToAddModList_r16));
+
+  auto add_bh_ch = [&](long lcid, const uint8_t ch_bytes[2], bool with_sr_id, long sr_id_val) {
+    auto *bh_ch = (NR_BH_RLC_ChannelConfig_r16_t *)calloc_or_fail(1, sizeof(NR_BH_RLC_ChannelConfig_r16_t));
+    bh_ch->bh_LogicalChannelIdentity_r16 =
+        (NR_BH_LogicalChannelIdentity_r16_t *)calloc_or_fail(1, sizeof(NR_BH_LogicalChannelIdentity_r16_t));
+    bh_ch->bh_LogicalChannelIdentity_r16->present = NR_BH_LogicalChannelIdentity_r16_PR_bh_LogicalChannelIdentityExt_r16;
+    bh_ch->bh_LogicalChannelIdentity_r16->choice.bh_LogicalChannelIdentityExt_r16 = lcid;
+    init_bit_string(&bh_ch->bh_RLC_ChannelID_r16, ch_bytes, 2, 0);
+
+    bh_ch->mac_LogicalChannelConfig_r16 =
+        (NR_LogicalChannelConfig_t *)calloc_or_fail(1, sizeof(NR_LogicalChannelConfig_t));
+    bh_ch->mac_LogicalChannelConfig_r16->ul_SpecificParameters =
+        (decltype(bh_ch->mac_LogicalChannelConfig_r16->ul_SpecificParameters))calloc_or_fail(
+            1, sizeof(*bh_ch->mac_LogicalChannelConfig_r16->ul_SpecificParameters));
+    auto *ul_sp = bh_ch->mac_LogicalChannelConfig_r16->ul_SpecificParameters;
+    ul_sp->priority = 1;
+    ul_sp->prioritisedBitRate = NR_LogicalChannelConfig__ul_SpecificParameters__prioritisedBitRate_infinity;
+    ul_sp->bucketSizeDuration = NR_LogicalChannelConfig__ul_SpecificParameters__bucketSizeDuration_ms100;
+    ul_sp->logicalChannelGroup = (long *)calloc_or_fail(1, sizeof(long));
+    *ul_sp->logicalChannelGroup = 0;
+    if (with_sr_id) {
+      ul_sp->schedulingRequestID = (NR_SchedulingRequestId_t *)calloc_or_fail(1, sizeof(NR_SchedulingRequestId_t));
+      *ul_sp->schedulingRequestID = sr_id_val;
+    }
+    ASN_SEQUENCE_ADD(&cg->ext2->bh_RLC_ChannelToAddModList_r16->list, bh_ch);
+  };
+
+  add_bh_ch(320, ch1_bytes, true, 0);
+  add_bh_ch(321, ch2_bytes, false, 0);
+
+  void *cg_buf = nullptr;
+  ssize_t cg_len = uper_encode_to_new_buffer(&asn_DEF_NR_CellGroupConfig, nullptr, cg, &cg_buf);
+  ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, cg);
+  ASSERT_GT(cg_len, 0);
+
+  auto *reconf = (NR_RRCReconfiguration_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_t));
+  reconf->rrc_TransactionIdentifier = 1;
+  reconf->criticalExtensions.present = NR_RRCReconfiguration__criticalExtensions_PR_rrcReconfiguration;
+  auto *ies = (NR_RRCReconfiguration_IEs_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_IEs_t));
+  reconf->criticalExtensions.choice.rrcReconfiguration = ies;
+  auto *v1530 = (NR_RRCReconfiguration_v1530_IEs_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_v1530_IEs_t));
+  ies->nonCriticalExtension = v1530;
+  v1530->masterCellGroup = (OCTET_STRING_t *)calloc_or_fail(1, sizeof(OCTET_STRING_t));
+  ASSERT_EQ(OCTET_STRING_fromBuf(v1530->masterCellGroup, (const char *)cg_buf, (int)cg_len), 0);
+  free(cg_buf);
+
+  auto *v1540 = (NR_RRCReconfiguration_v1540_IEs_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_v1540_IEs_t));
+  v1530->nonCriticalExtension = v1540;
+  auto *v1560 = (NR_RRCReconfiguration_v1560_IEs_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_v1560_IEs_t));
+  v1540->nonCriticalExtension = v1560;
+  auto *v1610 = (NR_RRCReconfiguration_v1610_IEs_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_v1610_IEs_t));
+  v1560->nonCriticalExtension = v1610;
+
+  v1610->bap_Config_r16 = (NR_SetupRelease_BAP_Config_r16_t *)calloc_or_fail(1, sizeof(NR_SetupRelease_BAP_Config_r16_t));
+  v1610->bap_Config_r16->present = NR_SetupRelease_BAP_Config_r16_PR_setup;
+  auto *bap_cfg = (NR_BAP_Config_r16_t *)calloc_or_fail(1, sizeof(NR_BAP_Config_r16_t));
+  v1610->bap_Config_r16->choice.setup = bap_cfg;
+  bap_cfg->bap_Address_r16 = (BIT_STRING_t *)calloc_or_fail(1, sizeof(BIT_STRING_t));
+  init_bit_string(bap_cfg->bap_Address_r16, mt_bap_addr, sizeof(mt_bap_addr), 6);
+  bap_cfg->defaultUL_BAP_RoutingID_r16 = (NR_BAP_RoutingID_r16_t *)calloc_or_fail(1, sizeof(NR_BAP_RoutingID_r16_t));
+  init_bit_string(&bap_cfg->defaultUL_BAP_RoutingID_r16->bap_Address_r16, donor_bap_addr, sizeof(donor_bap_addr), 6);
+  init_bit_string(&bap_cfg->defaultUL_BAP_RoutingID_r16->bap_PathId_r16, path_id, sizeof(path_id), 6);
+  bap_cfg->defaultUL_BH_RLC_Channel_r16 = (NR_BH_RLC_ChannelID_r16_t *)calloc_or_fail(1, sizeof(NR_BH_RLC_ChannelID_r16_t));
+  init_bit_string(bap_cfg->defaultUL_BH_RLC_Channel_r16, ch1_bytes, sizeof(ch1_bytes), 0);
+
+  nr_rrc_iab_process_reconfiguration(rrc_, reconf, 0);
+  ASN_STRUCT_FREE(asn_DEF_NR_RRCReconfiguration, reconf);
+
+  notifiedFIFO_elt_t *elt = pollNotifiedFIFO(&mac_nf_);
+  ASSERT_NE(elt, nullptr);
+  process_msg_rcc_to_mac((nr_mac_rrc_message_t *)NotifiedFifoData(elt), 0);
+  delNotifiedFIFO_elt(elt);
+
+  EXPECT_GE(nr_mac_find_bh_lc_idx(mac_, 320), 0);
+  EXPECT_GE(nr_mac_find_bh_lc_idx(mac_, 321), 0);
+
+  auto find_lc_sr_id = [](const NR_UE_MAC_INST_t *mac, long lcid, int *out_sr_id) -> bool {
+    for (int idx = 0; idx < mac->lc_ordered_list.count; idx++) {
+      if (mac->lc_ordered_list.array[idx]->lcid == lcid) {
+        *out_sr_id = mac->lc_ordered_list.array[idx]->sr_id;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  int sr_id_320 = -99;
+  int sr_id_321 = -99;
+  ASSERT_TRUE(find_lc_sr_id(mac_, 320, &sr_id_320));
+  ASSERT_TRUE(find_lc_sr_id(mac_, 321, &sr_id_321));
+  EXPECT_EQ(sr_id_320, 0);
+  EXPECT_EQ(sr_id_321, -1);
+
+  EXPECT_EQ(nr_mac_release_bh_lc(mac_, 320), 0);
+  EXPECT_EQ(nr_mac_release_bh_lc(mac_, 321), 0);
+  nr_rrc_iab_teardown(rrc_);
 }
 
 } // namespace

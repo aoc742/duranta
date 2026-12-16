@@ -13,6 +13,9 @@ extern "C" {
 #include "openair2/LAYER2/NR_MAC_COMMON/nr_mac_iab_ce.h"
 #include "executables/softmodem-common.h"
 #include "openair2/LAYER2/nr_rlc/nr_rlc_oai_api.h"
+#include "NR_BH-RLC-ChannelConfig-r16.h"
+#include "NR_BH-LogicalChannelIdentity-r16.h"
+#include "NR_LogicalChannelConfig.h"
 #include "common/utils/ocp_itti/intertask_interface.h"
 
 namespace {
@@ -861,6 +864,254 @@ TEST(nr_ue_mac_iab_bh, reconfig_bh_lc_to_ext_lcg_updates_table_and_flag)
 
   EXPECT_EQ(nr_mac_release_bh_lc(mac, 320), 0);
   softmodem_params.phy_test = saved_phy_test;
+}
+
+// (e) BH-RLC-ChannelConfig schedulingRequestID = 0 uses PUCCH SR normally,
+//     and nr_update_sr triggers RA fallback instead of dropping UL BSR when sr_id == -1
+TEST(nr_ue_mac_iab_bh, sr_id_zero_uses_pucch_sr_and_minus_one_triggers_ra_fallback)
+{
+  // Part 1: Verify BH-RLC-ChannelConfig with schedulingRequestID = 0 populates sr_id = 0 via nr_rrc_mac_config_req_cg
+  {
+    const int saved_phy_test = softmodem_params.phy_test;
+    softmodem_params.phy_test = 1;
+    NR_UE_MAC_INST_t *mac = get_mac_inst(0);
+    if (!mac)
+      mac = nr_l2_init_ue(0, 1, 0);
+    ASSERT_NE(mac, nullptr);
+    if (!mac->dl_config_request || !mac->ul_config_request)
+      ue_init_config_request(mac, 20);
+    mac->frame_structure.numb_slots_frame = 20;
+
+    uint8_t ch1_buf[2] = {0x00, 0x01};
+    NR_SchedulingRequestId_t sr0 = 0;
+    NR_LogicalChannelConfig_t lc_cfg = {};
+    std::remove_pointer_t<decltype(lc_cfg.ul_SpecificParameters)> ul_params = {};
+    ul_params.priority = 1;
+    ul_params.prioritisedBitRate = NR_LogicalChannelConfig__ul_SpecificParameters__prioritisedBitRate_infinity;
+    ul_params.bucketSizeDuration = NR_LogicalChannelConfig__ul_SpecificParameters__bucketSizeDuration_ms100;
+    long lcg0 = 0;
+    ul_params.logicalChannelGroup = &lcg0;
+    ul_params.schedulingRequestID = &sr0;
+    lc_cfg.ul_SpecificParameters = &ul_params;
+
+    NR_BH_LogicalChannelIdentity_r16_t bh_lcid = {};
+    bh_lcid.present = NR_BH_LogicalChannelIdentity_r16_PR_bh_LogicalChannelIdentityExt_r16;
+    bh_lcid.choice.bh_LogicalChannelIdentityExt_r16 = 320;
+
+    NR_BH_RLC_ChannelConfig_r16_t bh_ch = {};
+    bh_ch.bh_RLC_ChannelID_r16.buf = ch1_buf;
+    bh_ch.bh_RLC_ChannelID_r16.size = sizeof(ch1_buf);
+    bh_ch.bh_RLC_ChannelID_r16.bits_unused = 0;
+    bh_ch.bh_LogicalChannelIdentity_r16 = &bh_lcid;
+    bh_ch.mac_LogicalChannelConfig_r16 = &lc_cfg;
+
+    NR_BH_RLC_ChannelConfig_r16_t *bh_arr[1] = {&bh_ch};
+    NR_CellGroupConfig_t cg = {};
+    std::remove_pointer_t<decltype(cg.ext2)> cg_ext2 = {};
+    std::remove_pointer_t<decltype(cg_ext2.bh_RLC_ChannelToAddModList_r16)> bh_list = {};
+    bh_list.list.array = bh_arr;
+    bh_list.list.count = 1;
+    cg_ext2.bh_RLC_ChannelToAddModList_r16 = &bh_list;
+    cg.ext2 = &cg_ext2;
+
+    nr_rrc_mac_config_req_cg(0, 0, 0, 0, &cg, nullptr);
+
+    ASSERT_GE(nr_mac_find_bh_lc_idx(mac, 320), 0);
+    int found_sr_id = -99;
+    for (int i = 0; i < mac->lc_ordered_list.count; ++i) {
+      if (mac->lc_ordered_list.array[i]->lcid == 320) {
+        found_sr_id = mac->lc_ordered_list.array[i]->sr_id;
+        break;
+      }
+    }
+    EXPECT_EQ(found_sr_id, 0);
+    EXPECT_EQ(nr_mac_release_bh_lc(mac, 320), 0);
+    softmodem_params.phy_test = saved_phy_test;
+  }
+
+  // Part 2: Valid sr_id = 0 with PUCCH SR resource triggers PUCCH SR normally (no RA fallback)
+  {
+    TestMacGuard g;
+    softmodem_params.phy_test = 0;
+    g.mac.crnti = 0x1234;
+    ASSERT_EQ(nr_mac_register_bh_lc(&g.mac, 320, 1, 0, 1, UINT_MAX, UINT_MAX, 0), 0);
+
+    NR_PUCCH_ResourceId_t pucch_res_id = 0;
+    std::remove_pointer_t<decltype(NR_SchedulingRequestResourceConfig_t::periodicityAndOffset)> sr_period_off = {};
+    sr_period_off.present = NR_SchedulingRequestResourceConfig__periodicityAndOffset_PR_sl10;
+    sr_period_off.choice.sl10 = 5;
+    NR_SchedulingRequestResourceConfig_t sr_res_cfg = {};
+    sr_res_cfg.schedulingRequestResourceId = 1;
+    sr_res_cfg.schedulingRequestID = 0;
+    sr_res_cfg.resource = &pucch_res_id;
+    sr_res_cfg.periodicityAndOffset = &sr_period_off;
+
+    NR_SchedulingRequestResourceConfig_t *sr_res_arr[1] = {&sr_res_cfg};
+    NR_PUCCH_Config_t pucch_cfg = {};
+    std::remove_pointer_t<decltype(pucch_cfg.schedulingRequestResourceToAddModList)> sr_list = {};
+    sr_list.list.array = sr_res_arr;
+    sr_list.list.count = 1;
+    pucch_cfg.schedulingRequestResourceToAddModList = &sr_list;
+    g.ul_bwp.pucch_Config = &pucch_cfg;
+    g.mac.scheduling_info.sr_info[0].active_SR_ID = true;
+
+    g_mock_rlc.set_tx_buf(320, 200u, 0x1A);
+    nr_uplink_indication_t ul_ind = {};
+    ul_ind.frame = 1;
+    ul_ind.slot = 0;
+    nr_ue_ul_scheduler(&g.mac, &ul_ind);
+
+    EXPECT_EQ(g.mac.scheduling_info.BSR_reporting_active, NR_BSR_TRIGGER_REGULAR);
+    EXPECT_TRUE(g.mac.scheduling_info.sr_info[0].pending);
+    EXPECT_FALSE(g.mac.sr_fallback_ra_triggered);
+    EXPECT_EQ(g.mac.state, UE_CONNECTED);
+
+    g.ul_bwp.pucch_Config = nullptr;
+  }
+
+  // Part 3: sr_id == -1 triggers RA fallback via nr_update_sr without dropping pending UL BSR;
+  // nr_ra_succeeded() resets sr_fallback_ra_triggered so subsequent slots can retry RA if BSR remains.
+  {
+    TestMacGuard g;
+    softmodem_params.phy_test = 0;
+    g.mac.crnti = 0x1234;
+    NR_RACH_ConfigCommon_t rach_cfg_common = {};
+    g.ul_bwp.rach_ConfigCommon = &rach_cfg_common;
+    ASSERT_EQ(nr_mac_register_bh_lc(&g.mac, 320, 1, 0, 1, UINT_MAX, UINT_MAX, -1), 0);
+
+    g_mock_rlc.set_tx_buf(320, 256u, 0x4C);
+    nr_uplink_indication_t ul_ind = {};
+    ul_ind.frame = 1;
+    ul_ind.slot = 0;
+    nr_ue_ul_scheduler(&g.mac, &ul_ind);
+
+    EXPECT_EQ(g.mac.scheduling_info.BSR_reporting_active, NR_BSR_TRIGGER_REGULAR);
+    EXPECT_EQ(g.mac.scheduling_info.regularBSR_trigger_lcid, 320);
+    EXPECT_TRUE(g.mac.sr_fallback_ra_triggered);
+    EXPECT_EQ(g.mac.state, UE_PERFORMING_RA);
+    EXPECT_TRUE(g.mac.msg3_C_RNTI);
+
+    // Complete RA without an UL grant yet: nr_ra_succeeded() resets sr_fallback_ra_triggered
+    // while keeping pending Regular BSR intact, allowing clean RA retry if no UL grant arrives.
+    nr_ra_succeeded(&g.mac, 1, 1);
+    EXPECT_EQ(g.mac.state, UE_CONNECTED);
+    EXPECT_FALSE(g.mac.sr_fallback_ra_triggered);
+    EXPECT_EQ(g.mac.scheduling_info.BSR_reporting_active, NR_BSR_TRIGGER_REGULAR);
+
+    ul_ind.frame = 1;
+    ul_ind.slot = 1;
+    nr_ue_ul_scheduler(&g.mac, &ul_ind);
+    EXPECT_EQ(g.mac.state, UE_PERFORMING_RA);
+    EXPECT_TRUE(g.mac.sr_fallback_ra_triggered);
+    EXPECT_EQ(g.mac.scheduling_info.BSR_reporting_active, NR_BSR_TRIGGER_REGULAR);
+
+    // Complete RA and receive UL grant: BSR/data transmitted, clearing BSR and sr_fallback_ra_triggered
+    nr_ra_succeeded(&g.mac, 1, 2);
+    EXPECT_FALSE(g.mac.sr_fallback_ra_triggered);
+    g.push_ul_grant(1, 2, 400u);
+    ul_ind.frame = 1;
+    ul_ind.slot = 2;
+    g_captured_ul_pdu.clear();
+    nr_ue_ul_scheduler(&g.mac, &ul_ind);
+    EXPECT_EQ(g_captured_ul_pdu.size(), 400u);
+    EXPECT_EQ(g.mac.scheduling_info.BSR_reporting_active, NR_BSR_TRIGGER_NONE);
+    EXPECT_FALSE(g.mac.sr_fallback_ra_triggered);
+
+    // Subsequent new data on BH-LC 320 (sr_id == -1) without grant triggers RA fallback again
+    g_mock_rlc.set_tx_buf(320, 128u, 0x5D);
+    ul_ind.frame = 1;
+    ul_ind.slot = 3;
+    nr_ue_ul_scheduler(&g.mac, &ul_ind);
+    EXPECT_EQ(g.mac.scheduling_info.BSR_reporting_active, NR_BSR_TRIGGER_REGULAR);
+    EXPECT_TRUE(g.mac.sr_fallback_ra_triggered);
+    EXPECT_EQ(g.mac.state, UE_PERFORMING_RA);
+    g.ul_bwp.rach_ConfigCommon = nullptr;
+  }
+
+  // Part 4 (M6-1): sr_id = 0 with PUCCH SR resource present, but active_SR_ID == false
+  // must NOT set sr->pending = true; must fall back to RA SR instead.
+  {
+    TestMacGuard g;
+    softmodem_params.phy_test = 0;
+    g.mac.crnti = 0x1234;
+    NR_RACH_ConfigCommon_t rach_cfg_common = {};
+    g.ul_bwp.rach_ConfigCommon = &rach_cfg_common;
+    ASSERT_EQ(nr_mac_register_bh_lc(&g.mac, 320, 1, 0, 1, UINT_MAX, UINT_MAX, 0), 0);
+
+    NR_PUCCH_ResourceId_t pucch_res_id = 0;
+    std::remove_pointer_t<decltype(NR_SchedulingRequestResourceConfig_t::periodicityAndOffset)> sr_period_off = {};
+    sr_period_off.present = NR_SchedulingRequestResourceConfig__periodicityAndOffset_PR_sl10;
+    sr_period_off.choice.sl10 = 5;
+    NR_SchedulingRequestResourceConfig_t sr_res_cfg = {};
+    sr_res_cfg.schedulingRequestResourceId = 1;
+    sr_res_cfg.schedulingRequestID = 0;
+    sr_res_cfg.resource = &pucch_res_id;
+    sr_res_cfg.periodicityAndOffset = &sr_period_off;
+
+    NR_SchedulingRequestResourceConfig_t *sr_res_arr[1] = {&sr_res_cfg};
+    NR_PUCCH_Config_t pucch_cfg = {};
+    std::remove_pointer_t<decltype(pucch_cfg.schedulingRequestResourceToAddModList)> sr_list = {};
+    sr_list.list.array = sr_res_arr;
+    sr_list.list.count = 1;
+    pucch_cfg.schedulingRequestResourceToAddModList = &sr_list;
+    g.ul_bwp.pucch_Config = &pucch_cfg;
+    g.mac.scheduling_info.sr_info[0].active_SR_ID = false;
+
+    g_mock_rlc.set_tx_buf(320, 200u, 0x2B);
+    nr_uplink_indication_t ul_ind = {};
+    ul_ind.frame = 1;
+    ul_ind.slot = 0;
+    nr_ue_ul_scheduler(&g.mac, &ul_ind);
+
+    EXPECT_FALSE(g.mac.scheduling_info.sr_info[0].pending);
+    EXPECT_TRUE(g.mac.sr_fallback_ra_triggered);
+    EXPECT_EQ(g.mac.state, UE_PERFORMING_RA);
+    EXPECT_EQ(g.mac.scheduling_info.BSR_reporting_active, NR_BSR_TRIGGER_REGULAR);
+
+    g.ul_bwp.pucch_Config = nullptr;
+    g.ul_bwp.rach_ConfigCommon = nullptr;
+  }
+
+  // Part 5 (M6-3): current_UL_BWP == NULL or rach_ConfigCommon == NULL does not crash or
+  // invoke schedule_RA_after_SR_failure(); once restored, RA fallback triggers cleanly.
+  {
+    TestMacGuard g;
+    softmodem_params.phy_test = 0;
+    g.mac.crnti = 0x1234;
+    ASSERT_EQ(nr_mac_register_bh_lc(&g.mac, 320, 1, 0, 1, UINT_MAX, UINT_MAX, -1), 0);
+
+    // 5a: current_UL_BWP == NULL
+    g.mac.current_UL_BWP = nullptr;
+    g_mock_rlc.set_tx_buf(320, 128u, 0x3C);
+    nr_uplink_indication_t ul_ind = {};
+    ul_ind.frame = 1;
+    ul_ind.slot = 0;
+    nr_ue_ul_scheduler(&g.mac, &ul_ind);
+
+    EXPECT_EQ(g.mac.state, UE_CONNECTED);
+    EXPECT_FALSE(g.mac.sr_fallback_ra_triggered);
+    EXPECT_EQ(g.mac.scheduling_info.BSR_reporting_active, NR_BSR_TRIGGER_REGULAR);
+
+    // 5b: current_UL_BWP != NULL, rach_ConfigCommon == NULL
+    g.mac.current_UL_BWP = &g.ul_bwp;
+    g.ul_bwp.rach_ConfigCommon = nullptr;
+    ul_ind.slot = 1;
+    nr_ue_ul_scheduler(&g.mac, &ul_ind);
+
+    EXPECT_EQ(g.mac.state, UE_CONNECTED);
+    EXPECT_FALSE(g.mac.sr_fallback_ra_triggered);
+    EXPECT_EQ(g.mac.scheduling_info.BSR_reporting_active, NR_BSR_TRIGGER_REGULAR);
+
+    // 5c: rach_ConfigCommon restored -> RA fallback triggers cleanly
+    NR_RACH_ConfigCommon_t rach_cfg_common = {};
+    g.ul_bwp.rach_ConfigCommon = &rach_cfg_common;
+    ul_ind.slot = 2;
+    nr_ue_ul_scheduler(&g.mac, &ul_ind);
+
+    EXPECT_TRUE(g.mac.sr_fallback_ra_triggered);
+    EXPECT_EQ(g.mac.state, UE_PERFORMING_RA);
+    g.ul_bwp.rach_ConfigCommon = nullptr;
+  }
 }
 
 int main(int argc, char **argv)

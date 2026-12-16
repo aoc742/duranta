@@ -237,9 +237,9 @@ void reset_mac_inst(NR_UE_MAC_INST_t *nr_mac)
     nr_mac->ul_harq_info[k].last_ndi = -1; // initialize to invalid value
 
   // stop any ongoing RACH procedure
+  nr_mac->sr_fallback_ra_triggered = false;
   if (nr_mac->ra.RA_active) {
     nr_mac->msg3_C_RNTI = false;
-    nr_mac->sr_fallback_ra_triggered = false;
     nr_mac->ra.ra_state = nrRA_UE_IDLE;
     nr_mac->ra.RA_active = false;
   }

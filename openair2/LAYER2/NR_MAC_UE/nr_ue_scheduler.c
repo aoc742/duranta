@@ -1559,6 +1559,10 @@ void schedule_RA_after_SR_failure(NR_UE_MAC_INST_t *mac)
 {
   if (get_softmodem_params()->phy_test)
     return; // cannot trigger RA in phytest mode
+  if (mac->current_UL_BWP == NULL || mac->current_UL_BWP->rach_ConfigCommon == NULL) {
+    LOG_W(NR_MAC, "[UE %d] Cannot schedule RA after SR failure: UL BWP or rach-ConfigCommon missing\n", mac->ue_id);
+    return;
+  }
   trigger_MAC_UE_RA(mac, NULL);
   // release PUCCH for all Serving Cells;
   // release SRS for all Serving Cells;
@@ -1570,6 +1574,34 @@ void schedule_RA_after_SR_failure(NR_UE_MAC_INST_t *mac)
     clear_ul_config_request(mac);
   // clear any PUSCH resources for semi-persistent CSI reporting
   // TODO we don't have semi-persistent CSI reporting
+}
+
+static void nr_trigger_ra_sr_fallback(NR_UE_MAC_INST_t *mac, const nr_lcordered_info_t *lc_info)
+{
+  // Wait until any pending Msg4/MsgB HARQ feedback PUCCH has been transmitted
+  if (mac->sr_fallback_ra_triggered || mac->ra.ra_pucch) {
+    LOG_D(NR_MAC,
+          "[UE %d] RA SR fallback already triggered or Msg4 PUCCH pending for LCID %ld (sr_id=%d)\n",
+          mac->ue_id,
+          lc_info->lcid,
+          lc_info->sr_id);
+    return;
+  }
+  if (mac->current_UL_BWP == NULL || mac->current_UL_BWP->rach_ConfigCommon == NULL) {
+    LOG_W(NR_MAC,
+          "[UE %d] Cannot trigger Random Access SR fallback for LCID %ld (sr_id=%d): UL BWP or rach-ConfigCommon missing\n",
+          mac->ue_id,
+          lc_info->lcid,
+          lc_info->sr_id);
+    return;
+  }
+  LOG_W(NR_MAC,
+        "[UE %d] Triggering Random Access SR fallback for LCID %ld (sr_id=%d, TS 38.321 5.4.4)\n",
+        mac->ue_id,
+        lc_info->lcid,
+        lc_info->sr_id);
+  mac->sr_fallback_ra_triggered = true;
+  schedule_RA_after_SR_failure(mac);
 }
 
 static void nr_update_sr(NR_UE_MAC_INST_t *mac, bool BSRsent)
@@ -1596,6 +1628,7 @@ static void nr_update_sr(NR_UE_MAC_INST_t *mac, bool BSRsent)
   if (lc_info == NULL) { // all queues are empty
     // nothing left to report: a pending regular BSR is cancelled together with the SRs
     sched_info->BSR_reporting_active &= ~NR_BSR_TRIGGER_REGULAR;
+    mac->sr_fallback_ra_triggered = false;
     for (int i = 0; i < NR_MAX_SR_ID; i++) {
       nr_sr_info_t *sr = &sched_info->sr_info[i];
       if (sr->active_SR_ID) {
@@ -1609,7 +1642,11 @@ static void nr_update_sr(NR_UE_MAC_INST_t *mac, bool BSRsent)
   }
 
   // if a Regular BSR has been triggered and logicalChannelSR-DelayTimer is not running
-  if (BSRsent || nr_timer_is_active(&sched_info->sr_DelayTimer))
+  if (BSRsent) {
+    mac->sr_fallback_ra_triggered = false;
+    return;
+  }
+  if (nr_timer_is_active(&sched_info->sr_DelayTimer))
     return;
 
   // an SR is only triggered while a Regular BSR is pending (TS 38.321 5.4.4)
@@ -1619,7 +1656,7 @@ static void nr_update_sr(NR_UE_MAC_INST_t *mac, bool BSRsent)
   // if there is no UL-SCH resource available for a new transmission (ie we are at this point)
   // if the MAC entity is configured with configured uplink grant(s) and the Regular BSR was triggered for a
   // logical channel for which logicalChannelSR-Mask is set to false or
-  if (mac->current_UL_BWP->configuredGrantConfig && lc_info->lc_SRMask)
+  if (mac->current_UL_BWP && mac->current_UL_BWP->configuredGrantConfig && lc_info->lc_SRMask)
     return;
 
   // if the UL-SCH resources available for a new transmission do not meet the LCP mapping restrictions
@@ -1628,27 +1665,27 @@ static void nr_update_sr(NR_UE_MAC_INST_t *mac, bool BSRsent)
   NR_UE_UL_BWP_t *current_UL_BWP = mac->current_UL_BWP;
   NR_PUCCH_Config_t *pucch_Config = current_UL_BWP ? current_UL_BWP->pucch_Config : NULL;
 
-  if (lc_info->sr_id < 0 || lc_info->sr_id >= NR_MAX_SR_ID)
-    LOG_E(NR_MAC, "No SR corresponding to this LCID\n"); // TODO not sure what to do here
-  else {
+  if (lc_info->sr_id < 0 || lc_info->sr_id >= NR_MAX_SR_ID) {
+    // TS 38.321 §5.4.4: when no valid PUCCH SR is configured for this logical channel
+    // (including BH-LCs without schedulingRequestID), initiate Random Access SR on SpCell.
+    nr_trigger_ra_sr_fallback(mac, lc_info);
+  } else {
     nr_sr_info_t *sr = &sched_info->sr_info[lc_info->sr_id];
-    if (!sr->pending) {
-      if (check_pucchres_for_pending_SR(pucch_Config, lc_info->sr_id)) {
+    if (sr->active_SR_ID && check_pucchres_for_pending_SR(pucch_Config, lc_info->sr_id)) {
+      if (!sr->pending) {
         // trigger SR
         LOG_D(NR_MAC, "Triggering SR for ID %d\n", lc_info->sr_id);
         mac->sr_fallback_ra_triggered = false;
         sr->pending = true;
         sr->counter = 0;
-      } else if (!mac->sr_fallback_ra_triggered && !mac->ra.ra_pucch) {
-        // initiate a Random Access procedure on the SpCell and cancel the pending SR
-        // if the MAC entity has no valid PUCCH resource configured for the pending SR
-        // Wait until any pending Msg4/MsgB HARQ feedback PUCCH has been transmitted
-        sr->pending = false;
-        sr->counter = 0;
-        nr_timer_stop(&sr->prohibitTimer);
-        mac->sr_fallback_ra_triggered = true;
-        schedule_RA_after_SR_failure(mac);
       }
+    } else {
+      // initiate a Random Access procedure on the SpCell and cancel the pending SR
+      // if the MAC entity has no active SR configuration or valid PUCCH resource for this SR
+      sr->pending = false;
+      sr->counter = 0;
+      nr_timer_stop(&sr->prohibitTimer);
+      nr_trigger_ra_sr_fallback(mac, lc_info);
     }
   }
 }
