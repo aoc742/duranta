@@ -134,6 +134,23 @@ static void get_options(configmodule_interface_t *cfg)
   paramdef_t cmdline_params[] = CMDLINE_NRUEPARAMS_DESC;
   int numparams = sizeofArray(cmdline_params);
   config_get(cfg, cmdline_params, numparams, NULL);
+
+  int iab_mt_cfg = 0;
+  int miab_mt_cfg = 0;
+  int iab_allow_nas_cfg = 0;
+  paramdef_t libcfg_iab_params[] = {
+      {"iab_mt", NULL, PARAMFLAG_BOOL, .iptr = &iab_mt_cfg, .defintval = 0, TYPE_INT, 0},
+      {"miab_mt", NULL, PARAMFLAG_BOOL, .iptr = &miab_mt_cfg, .defintval = 0, TYPE_INT, 0},
+      {"iab_allow_nas_pdu_session", NULL, PARAMFLAG_BOOL, .iptr = &iab_allow_nas_cfg, .defintval = 0, TYPE_INT, 0},
+  };
+  config_get(cfg, libcfg_iab_params, sizeofArray(libcfg_iab_params), NULL);
+
+  nrUE_params.iab_mt_mode = (nrUE_params.iab_mt_mode || iab_mt_cfg) ? 1 : 0;
+  nrUE_params.miab_mt_mode = (nrUE_params.miab_mt_mode || miab_mt_cfg) ? 1 : 0;
+  nrUE_params.iab_allow_nas_pdu_session = (nrUE_params.iab_allow_nas_pdu_session || iab_allow_nas_cfg) ? 1 : 0;
+  if (nrUE_params.miab_mt_mode) {
+    nrUE_params.iab_mt_mode = 1;
+  }
 }
 
 // set PHY vars from command line
@@ -278,6 +295,12 @@ int main(int argc, char **argv)
 
   nr_pdcp_layer_init();
   nas_init_nrue(NB_UE_INST);
+  for (int inst = 0; inst < NB_UE_INST; inst++) {
+    nas_set_iab_mt_mode(inst,
+                        get_nrUE_params()->iab_mt_mode != 0,
+                        get_nrUE_params()->miab_mt_mode != 0,
+                        get_nrUE_params()->iab_allow_nas_pdu_session != 0);
+  }
 
   nrue_set_ru_params(uniqCfg);
   nrue_set_cell_params(uniqCfg);
@@ -288,6 +311,12 @@ int main(int argc, char **argv)
              get_nrUE_params()->rbconfig_file,
              get_nrUE_params()->ue_capability_rx2tx,
              nrue_get_ru(0)->cell[0].numerology);
+  for (int inst = 0; inst < NB_UE_INST; inst++) {
+    nr_rrc_set_iab_mt_mode(inst,
+                           get_nrUE_params()->iab_mt_mode != 0,
+                           get_nrUE_params()->miab_mt_mode != 0,
+                           get_nrUE_params()->iab_allow_nas_pdu_session != 0);
+  }
 
   // start time manager with some reasonable default for the running mode
   // (may be overwritten in configuration file or command line)

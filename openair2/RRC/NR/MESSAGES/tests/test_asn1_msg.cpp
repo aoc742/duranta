@@ -997,6 +997,97 @@ TEST(nr_asn1, iab_other_information_and_ue_cap_roundtrip)
   ASN_STRUCT_FREE(asn_DEF_NR_UE_NR_Capability, cap_dec);
 }
 
+TEST(nr_asn1, do_rrc_setup_complete_iab_and_miab_helpers)
+{
+  const char nas_payload[] = {0x7e, 0x00, 0x41, 0x79};
+
+  /* 1) Legacy UE via do_RRCSetupComplete omits v1610 IAB indications */
+  {
+    uint8_t buf[256] = {0};
+    int len = do_RRCSetupComplete(buf, sizeof(buf), 1, 1, true, UINT64_MAX, sizeof(nas_payload), nas_payload);
+    ASSERT_GT(len, 0);
+
+    NR_UL_DCCH_Message_t *dec = nullptr;
+    asn_dec_rval_t r = uper_decode_complete(nullptr, &asn_DEF_NR_UL_DCCH_Message, (void **)&dec, buf, (size_t)len);
+    ASSERT_EQ(r.code, RC_OK);
+    ASSERT_NE(dec, nullptr);
+    NR_RRCSetupComplete_IEs_t *ies = dec->message.choice.c1->choice.rrcSetupComplete->criticalExtensions.choice.rrcSetupComplete;
+    EXPECT_EQ(ies->nonCriticalExtension, nullptr);
+    ASN_STRUCT_FREE(asn_DEF_NR_UL_DCCH_Message, dec);
+  }
+
+  /* 2) Fixed IAB-MT sets v1610->iab_NodeIndication_r16 */
+  {
+    uint8_t buf[256] = {0};
+    int len = do_RRCSetupComplete_iab(
+        buf, sizeof(buf), 1, 1, true, UINT64_MAX, sizeof(nas_payload), nas_payload, true, false);
+    ASSERT_GT(len, 0);
+
+    NR_UL_DCCH_Message_t *dec = nullptr;
+    asn_dec_rval_t r = uper_decode_complete(nullptr, &asn_DEF_NR_UL_DCCH_Message, (void **)&dec, buf, (size_t)len);
+    ASSERT_EQ(r.code, RC_OK);
+    ASSERT_NE(dec, nullptr);
+    NR_RRCSetupComplete_IEs_t *ies = dec->message.choice.c1->choice.rrcSetupComplete->criticalExtensions.choice.rrcSetupComplete;
+    ASSERT_NE(ies->nonCriticalExtension, nullptr);
+    ASSERT_NE(ies->nonCriticalExtension->iab_NodeIndication_r16, nullptr);
+    EXPECT_EQ(*ies->nonCriticalExtension->iab_NodeIndication_r16, NR_RRCSetupComplete_v1610_IEs__iab_NodeIndication_r16_true);
+    EXPECT_EQ(ies->nonCriticalExtension->nonCriticalExtension, nullptr);
+    ASN_STRUCT_FREE(asn_DEF_NR_UL_DCCH_Message, dec);
+  }
+
+  /* 3) Mobile IAB-MT sets v1800->mobileIAB_NodeIndication_r18 */
+  {
+    uint8_t buf[256] = {0};
+    int len = do_RRCSetupComplete_iab(
+        buf, sizeof(buf), 2, 1, true, UINT64_MAX, sizeof(nas_payload), nas_payload, false, true);
+    ASSERT_GT(len, 0);
+
+    NR_UL_DCCH_Message_t *dec = nullptr;
+    asn_dec_rval_t r = uper_decode_complete(nullptr, &asn_DEF_NR_UL_DCCH_Message, (void **)&dec, buf, (size_t)len);
+    ASSERT_EQ(r.code, RC_OK);
+    ASSERT_NE(dec, nullptr);
+    NR_RRCSetupComplete_IEs_t *ies = dec->message.choice.c1->choice.rrcSetupComplete->criticalExtensions.choice.rrcSetupComplete;
+    ASSERT_NE(ies->nonCriticalExtension, nullptr);
+    EXPECT_EQ(ies->nonCriticalExtension->iab_NodeIndication_r16, nullptr);
+    ASSERT_NE(ies->nonCriticalExtension->nonCriticalExtension, nullptr);
+    ASSERT_NE(ies->nonCriticalExtension->nonCriticalExtension->nonCriticalExtension, nullptr);
+    NR_RRCSetupComplete_v1800_IEs_t *v1800 =
+        ies->nonCriticalExtension->nonCriticalExtension->nonCriticalExtension->nonCriticalExtension;
+    ASSERT_NE(v1800, nullptr);
+    ASSERT_NE(v1800->mobileIAB_NodeIndication_r18, nullptr);
+    EXPECT_EQ(*v1800->mobileIAB_NodeIndication_r18, NR_RRCSetupComplete_v1800_IEs__mobileIAB_NodeIndication_r18_true);
+    ASN_STRUCT_FREE(asn_DEF_NR_UL_DCCH_Message, dec);
+  }
+}
+
+TEST(nr_asn1, do_iab_other_information_r16_roundtrip)
+{
+  uint8_t buf[128] = {0};
+  int len = do_IABOtherInformation_r16(buf, sizeof(buf), 2, 1, 2);
+  ASSERT_GT(len, 0);
+
+  NR_UL_DCCH_Message_t *dec = nullptr;
+  asn_dec_rval_t r = uper_decode_complete(nullptr, &asn_DEF_NR_UL_DCCH_Message, (void **)&dec, buf, (size_t)len);
+  ASSERT_EQ(r.code, RC_OK);
+  ASSERT_NE(dec, nullptr);
+  ASSERT_EQ(dec->message.present, NR_UL_DCCH_MessageType_PR_messageClassExtension);
+  ASSERT_EQ(dec->message.choice.messageClassExtension->present, NR_UL_DCCH_MessageType__messageClassExtension_PR_c2);
+  ASSERT_EQ(dec->message.choice.messageClassExtension->choice.c2->present,
+            NR_UL_DCCH_MessageType__messageClassExtension__c2_PR_iabOtherInformation_r16);
+  NR_IABOtherInformation_r16_t *info =
+      dec->message.choice.messageClassExtension->choice.c2->choice.iabOtherInformation_r16;
+  EXPECT_EQ(info->dummy, 2L);
+  NR_IABOtherInformation_r16_IEs_t *ies = info->criticalExtensions.choice.iabOtherInformation_r16;
+  ASSERT_EQ(ies->ip_InfoType_r16.present, NR_IABOtherInformation_r16_IEs__ip_InfoType_r16_PR_iab_IP_Request_r16);
+  NR_IAB_IP_AddressNumReq_r16_t *req = ies->ip_InfoType_r16.choice.iab_IP_Request_r16->iab_IPv4_AddressNumReq_r16;
+  ASSERT_NE(req, nullptr);
+  ASSERT_NE(req->f1_C_Traffic_NumReq_r16, nullptr);
+  EXPECT_EQ(*req->f1_C_Traffic_NumReq_r16, 1L);
+  ASSERT_NE(req->f1_U_Traffic_NumReq_r16, nullptr);
+  EXPECT_EQ(*req->f1_U_Traffic_NumReq_r16, 2L);
+  ASN_STRUCT_FREE(asn_DEF_NR_UL_DCCH_Message, dec);
+}
+
 int main(int argc, char **argv)
 {
   logInit();

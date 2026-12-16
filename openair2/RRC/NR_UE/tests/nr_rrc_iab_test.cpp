@@ -1,0 +1,881 @@
+/*
+ * SPDX-License-Identifier: LicenseRef-CSSL-1.0
+ */
+
+#include <gtest/gtest.h>
+#include <arpa/inet.h>
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+#ifndef _Atomic
+#define _Atomic(T) std::atomic<T>
+#define NR_RRC_IAB_TEST_DEFINED_ATOMIC 1
+#endif
+
+extern "C" {
+#include "common/config/config_userapi.h"
+#include "common/ran_context.h"
+#include "common/utils/LOG/log.h"
+#include "common/utils/assertions.h"
+#include "common/utils/ocp_itti/intertask_interface.h"
+#include "executables/softmodem-common.h"
+#include "openair2/LAYER2/NR_MAC_COMMON/nr_mac.h"
+#include "openair2/LAYER2/NR_MAC_UE/mac_proto.h"
+#include "openair2/LAYER2/nr_bap/nr_bap_entity.h"
+#include "openair2/LAYER2/nr_bap/nr_bap_tun.h"
+#include "openair2/LAYER2/nr_rlc/nr_rlc_oai_api.h"
+#include "openair2/RRC/NR/MESSAGES/asn1_msg.h"
+#include "openair2/RRC/NR_UE/L2_interface_ue.h"
+#include "openair2/RRC/NR_UE/rrc_defs.h"
+#include "openair2/RRC/NR_UE/rrc_proto.h"
+#include "openair3/NAS/NR_UE/nr_nas_msg.h"
+#include "openair3/NAS/NR_UE/5GS/5GSM/MSG/PduSessionEstablishmentAccept.h"
+#include "openair3/UICC/usim_interface.h"
+
+#include "NR_BAP-Config-r16.h"
+#include "NR_BAP-Parameters-r16.h"
+#include "NR_BAP-Parameters-v1700.h"
+#include "NR_BAP-RoutingID-r16.h"
+#include "NR_BH-LogicalChannelIdentity-r16.h"
+#include "NR_BH-RLC-ChannelConfig-r16.h"
+#include "NR_CellGroupConfig.h"
+#include "NR_IAB-IP-Address-r16.h"
+#include "NR_IAB-IP-AddressConfiguration-r16.h"
+#include "NR_IAB-IP-AddressConfigurationList-r16.h"
+#include "NR_IAB-IP-AddressNumReq-r16.h"
+#include "NR_IAB-ResourceConfig-r17.h"
+#include "NR_IABOtherInformation-r16-IEs.h"
+#include "NR_IABOtherInformation-r16.h"
+#include "NR_PLMN-Identity.h"
+#include "NR_PLMN-IdentityInfo.h"
+#include "NR_RRCReconfiguration-IEs.h"
+#include "NR_RRCReconfiguration-v1530-IEs.h"
+#include "NR_RRCReconfiguration-v1540-IEs.h"
+#include "NR_RRCReconfiguration-v1560-IEs.h"
+#include "NR_RRCReconfiguration-v1610-IEs.h"
+#include "NR_RRCSetupComplete-IEs.h"
+#include "NR_RRCSetupComplete-v1610-IEs.h"
+#include "NR_RRCSetupComplete-v1690-IEs.h"
+#include "NR_RRCSetupComplete-v1700-IEs.h"
+#include "NR_RRCSetupComplete-v1800-IEs.h"
+#include "NR_SIB1.h"
+#include "NR_SetupRelease.h"
+#include "NR_UE-NR-Capability-v1610.h"
+#include "NR_UE-NR-Capability-v1700.h"
+#include "NR_UE-NR-Capability-v1800.h"
+#include "NR_UL-DCCH-Message.h"
+
+void nr_rlc_ms_tick(void);
+}
+
+#ifdef NR_RRC_IAB_TEST_DEFINED_ATOMIC
+#undef _Atomic
+#undef NR_RRC_IAB_TEST_DEFINED_ATOMIC
+#endif
+
+/* Global runtime symbols required when linking NR_L2_UE / nr_nas without nr-uesoftmodem.c */
+RAN_CONTEXT_t RC;
+int NB_UE_INST = 1;
+static softmodem_params_t g_test_softmodem_params;
+static nrUE_params_t g_test_nrue_params;
+
+extern "C" {
+softmodem_params_t *get_softmodem_params(void)
+{
+  return &g_test_softmodem_params;
+}
+
+nrUE_params_t *get_nrUE_params(void)
+{
+  return &g_test_nrue_params;
+}
+
+int get_node_type(void)
+{
+  return -1;
+}
+
+void nr_mac_rrc_ra_ind(const module_id_t mod_id, bool success);
+}
+
+namespace {
+
+void init_bit_string(BIT_STRING_t *bs, const uint8_t *bytes, size_t size, int bits_unused)
+{
+  bs->buf = (uint8_t *)calloc_or_fail(size, 1);
+  memcpy(bs->buf, bytes, size);
+  bs->size = size;
+  bs->bits_unused = bits_unused;
+}
+
+NR_PLMN_IdentityInfo_t *make_plmn_info_with_mnc(long mnc_d1, bool iab_support_r16, bool miab_support_r18)
+{
+  NR_PLMN_IdentityInfo_t *plmn_info = (NR_PLMN_IdentityInfo_t *)calloc_or_fail(1, sizeof(NR_PLMN_IdentityInfo_t));
+  NR_PLMN_Identity_t *plmn = (NR_PLMN_Identity_t *)calloc_or_fail(1, sizeof(NR_PLMN_Identity_t));
+  plmn->mcc = (struct NR_MCC *)calloc_or_fail(1, sizeof(*plmn->mcc));
+  for (long d : {0L, 0L, 1L}) {
+    NR_MCC_MNC_Digit_t *digit = (NR_MCC_MNC_Digit_t *)calloc_or_fail(1, sizeof(NR_MCC_MNC_Digit_t));
+    *digit = d;
+    ASN_SEQUENCE_ADD(&plmn->mcc->list, digit);
+  }
+  for (long d : {0L, mnc_d1}) {
+    NR_MCC_MNC_Digit_t *digit = (NR_MCC_MNC_Digit_t *)calloc_or_fail(1, sizeof(NR_MCC_MNC_Digit_t));
+    *digit = d;
+    ASN_SEQUENCE_ADD(&plmn->mnc.list, digit);
+  }
+  ASN_SEQUENCE_ADD(&plmn_info->plmn_IdentityList.list, plmn);
+
+  const uint8_t cell_id_bytes[5] = {0x00, 0x00, 0x06, 0x6c, 0x10};
+  init_bit_string(&plmn_info->cellIdentity, cell_id_bytes, sizeof(cell_id_bytes), 4);
+  plmn_info->cellReservedForOperatorUse = NR_PLMN_IdentityInfo__cellReservedForOperatorUse_notReserved;
+
+  if (iab_support_r16) {
+    plmn_info->ext1 = (decltype(plmn_info->ext1))calloc_or_fail(1, sizeof(*plmn_info->ext1));
+    plmn_info->ext1->iab_Support_r16 = (long *)calloc_or_fail(1, sizeof(long));
+    *plmn_info->ext1->iab_Support_r16 = NR_PLMN_IdentityInfo__ext1__iab_Support_r16_true;
+  }
+  if (miab_support_r18) {
+    plmn_info->ext3 = (decltype(plmn_info->ext3))calloc_or_fail(1, sizeof(*plmn_info->ext3));
+    plmn_info->ext3->mobileIAB_Support_r18 = (long *)calloc_or_fail(1, sizeof(long));
+    *plmn_info->ext3->mobileIAB_Support_r18 = NR_PLMN_IdentityInfo__ext3__mobileIAB_Support_r18_true;
+  }
+  return plmn_info;
+}
+
+NR_PLMN_IdentityInfo_t *make_plmn_info(bool iab_support_r16, bool miab_support_r18)
+{
+  return make_plmn_info_with_mnc(1L, iab_support_r16, miab_support_r18);
+}
+
+NR_SIB1_t *make_test_sib1_entries(NR_PLMN_IdentityInfo_t *first, NR_PLMN_IdentityInfo_t *second = nullptr)
+{
+  NR_SIB1_t *sib1 = (NR_SIB1_t *)calloc_or_fail(1, sizeof(NR_SIB1_t));
+  ASN_SEQUENCE_ADD(&sib1->cellAccessRelatedInfo.plmn_IdentityInfoList.list, first);
+  if (second) {
+    ASN_SEQUENCE_ADD(&sib1->cellAccessRelatedInfo.plmn_IdentityInfoList.list, second);
+  }
+
+  sib1->servingCellConfigCommon =
+      (NR_ServingCellConfigCommonSIB_t *)calloc_or_fail(1, sizeof(*sib1->servingCellConfigCommon));
+  sib1->servingCellConfigCommon->downlinkConfigCommon.initialDownlinkBWP.genericParameters.subcarrierSpacing =
+      NR_SubcarrierSpacing_kHz30;
+  sib1->servingCellConfigCommon->downlinkConfigCommon.pcch_Config.nAndPagingFrameOffset.present =
+      NR_PCCH_Config__nAndPagingFrameOffset_PR_oneT;
+
+  sib1->ue_TimersAndConstants = (NR_UE_TimersAndConstants_t *)calloc_or_fail(1, sizeof(*sib1->ue_TimersAndConstants));
+  sib1->ue_TimersAndConstants->t300 = NR_UE_TimersAndConstants__t300_ms1000;
+  sib1->ue_TimersAndConstants->t301 = NR_UE_TimersAndConstants__t301_ms1000;
+  sib1->ue_TimersAndConstants->t310 = NR_UE_TimersAndConstants__t310_ms1000;
+  sib1->ue_TimersAndConstants->n310 = NR_UE_TimersAndConstants__n310_n1;
+  sib1->ue_TimersAndConstants->t311 = NR_UE_TimersAndConstants__t311_ms1000;
+  sib1->ue_TimersAndConstants->n311 = NR_UE_TimersAndConstants__n311_n1;
+  sib1->ue_TimersAndConstants->t319 = NR_UE_TimersAndConstants__t319_ms1000;
+  return sib1;
+}
+
+NR_SIB1_t *make_test_sib1(bool first_iab, bool first_miab, bool add_second_plmn = false, bool second_iab = false, bool second_miab = false)
+{
+  return make_test_sib1_entries(
+      make_plmn_info(first_iab, first_miab), add_second_plmn ? make_plmn_info(second_iab, second_miab) : nullptr);
+}
+
+void reset_rrc_si_state(NR_UE_RRC_INST_t *rrc, notifiedFIFO_t *mac_nf)
+{
+  rrc->nrRrcState = RRC_STATE_IDLE_NR;
+  rrc->ra_trigger = RA_NOT_RUNNING;
+  rrc->selected_plmn_identity = 1;
+  rrc->perNB[0].SInfo.sib1_validity = false;
+  asn1cFreeStruc(asn_DEF_NR_SIB1, rrc->perNB[0].SInfo.sib1);
+
+  nr_ue_nas_t *nas = get_ue_nas_info(rrc->ue_id);
+  free(nas->sn_id);
+  nas->sn_id = nullptr;
+
+  while (notifiedFIFO_elt_t *elt = pollNotifiedFIFO(mac_nf)) {
+    auto *msg = (nr_mac_rrc_message_t *)NotifiedFifoData(elt);
+    if (msg->payload_type == NR_MAC_RRC_CONFIG_SIB1 && msg->payload.config_sib1.sib1) {
+      ASN_STRUCT_FREE(asn_DEF_NR_SIB1, msg->payload.config_sib1.sib1);
+    } else if (msg->payload_type == NR_MAC_RRC_CONFIG_CG && msg->payload.config_cg.cellGroupConfig) {
+      ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, msg->payload.config_cg.cellGroupConfig);
+    }
+    delNotifiedFIFO_elt(elt);
+  }
+}
+
+class DurantaIabM2Test : public ::testing::Test {
+ protected:
+  static void SetUpTestSuite()
+  {
+    char arg0[] = "nr_rrc_iab_test";
+    char *argv[] = {arg0, nullptr};
+    uniqCfg = load_configmodule(1, argv, CONFIG_ENABLECMDLINEONLY);
+    ASSERT_NE(uniqCfg, nullptr);
+    if (!suite_initialized_) {
+      logInit();
+      memset(&g_test_softmodem_params, 0, sizeof(g_test_softmodem_params));
+      itti_init(TASK_MAX, tasks_info);
+      nas_init_nrue(1);
+      nr_l2_init_ue(0, 1, 3);
+      rrc_ = nr_rrc_init_ue(nullptr, 0, 1);
+      initNotifiedFIFO(&mac_nf_);
+      nr_rrc_set_mac_queue(0, &mac_nf_);
+      mac_ = get_mac_inst(0);
+      mac_->if_module = nullptr;
+      suite_initialized_ = true;
+    }
+  }
+
+  static void TearDownTestSuite()
+  {
+    if (uniqCfg) {
+      end_configmodule(uniqCfg);
+      uniqCfg = nullptr;
+    }
+  }
+
+  void TearDown() override
+  {
+    nr_rrc_iab_teardown(rrc_);
+    reset_rrc_si_state(rrc_, &mac_nf_);
+    nr_rrc_set_iab_mt_mode(0, false, false, false);
+    nas_set_iab_mt_mode(0, false, false, false);
+  }
+
+  static NR_UE_RRC_INST_t *rrc_;
+  static NR_UE_MAC_INST_t *mac_;
+  static notifiedFIFO_t mac_nf_;
+  static bool suite_initialized_;
+};
+
+NR_UE_RRC_INST_t *DurantaIabM2Test::rrc_ = nullptr;
+NR_UE_MAC_INST_t *DurantaIabM2Test::mac_ = nullptr;
+notifiedFIFO_t DurantaIabM2Test::mac_nf_;
+bool DurantaIabM2Test::suite_initialized_ = false;
+
+/*
+ * Scenario 1: TS 38.331 §5.2.2.4.2 / §6.2.2 SIB1 strict IAB/mIAB filtering
+ * - Accepts iab-Support-r16 for --iab-mt
+ * - Rejects barred SIB1 lacking iab-Support-r16 (frees plmn_id & sib1 cleanly under ASan)
+ * - Rejects iab-Support-r16-only SIB1 when --miab-mt requires mobileIAB-Support-r18
+ * - Iterates plmn-IdentityInfoList for multi-PLMN selected_plmn_identity
+ */
+TEST_F(DurantaIabM2Test, Sib1IabAndMiabStrictFiltering)
+{
+  /* 1a) --iab-mt rejects SIB1 lacking iab-Support-r16 */
+  nr_rrc_set_iab_mt_mode(0, true, false, false);
+  NR_SIB1_t *barred_sib1 = make_test_sib1(false, false);
+  EXPECT_FALSE(nr_rrc_process_sib1_iab(rrc_, &rrc_->perNB[0].SInfo, barred_sib1, false));
+  EXPECT_FALSE(rrc_->perNB[0].SInfo.sib1_validity);
+  EXPECT_EQ(rrc_->ra_trigger, RA_NOT_RUNNING);
+  EXPECT_EQ(get_ue_nas_info(0)->sn_id, nullptr);
+  EXPECT_EQ(pollNotifiedFIFO(&mac_nf_), nullptr);
+
+  /* 1b) --iab-mt accepts SIB1 with iab-Support-r16 = true */
+  NR_SIB1_t *iab_sib1 = make_test_sib1(true, false);
+  EXPECT_TRUE(nr_rrc_process_sib1_iab(rrc_, &rrc_->perNB[0].SInfo, iab_sib1, false));
+  EXPECT_TRUE(rrc_->perNB[0].SInfo.sib1_validity);
+  EXPECT_EQ(rrc_->ra_trigger, RRC_CONNECTION_SETUP);
+  EXPECT_NE(get_ue_nas_info(0)->sn_id, nullptr);
+  notifiedFIFO_elt_t *elt = pollNotifiedFIFO(&mac_nf_);
+  ASSERT_NE(elt, nullptr);
+  auto *mac_msg = (nr_mac_rrc_message_t *)NotifiedFifoData(elt);
+  EXPECT_EQ(mac_msg->payload_type, NR_MAC_RRC_CONFIG_SIB1);
+  ASN_STRUCT_FREE(asn_DEF_NR_SIB1, mac_msg->payload.config_sib1.sib1);
+  delNotifiedFIFO_elt(elt);
+
+  reset_rrc_si_state(rrc_, &mac_nf_);
+
+  /* 1c) --miab-mt rejects SIB1 that only has iab-Support-r16 without mobileIAB-Support-r18 */
+  nr_rrc_set_iab_mt_mode(0, true, true, false);
+  NR_SIB1_t *iab_only = make_test_sib1(true, false);
+  EXPECT_FALSE(nr_rrc_process_sib1_iab(rrc_, &rrc_->perNB[0].SInfo, iab_only, false));
+  EXPECT_FALSE(rrc_->perNB[0].SInfo.sib1_validity);
+  EXPECT_EQ(rrc_->ra_trigger, RA_NOT_RUNNING);
+  EXPECT_EQ(pollNotifiedFIFO(&mac_nf_), nullptr);
+
+  /* 1d) --miab-mt checks selected PLMN #2 across plmn-IdentityInfoList and accepts mobileIAB-Support-r18 */
+  rrc_->selected_plmn_identity = 2;
+  NR_SIB1_t *multi_plmn_sib1 = make_test_sib1(true, false, true, true, true);
+  EXPECT_TRUE(nr_rrc_process_sib1_iab(rrc_, &rrc_->perNB[0].SInfo, multi_plmn_sib1, false));
+  EXPECT_TRUE(rrc_->perNB[0].SInfo.sib1_validity);
+  elt = pollNotifiedFIFO(&mac_nf_);
+  ASSERT_NE(elt, nullptr);
+  mac_msg = (nr_mac_rrc_message_t *)NotifiedFifoData(elt);
+  ASN_STRUCT_FREE(asn_DEF_NR_SIB1, mac_msg->payload.config_sib1.sib1);
+  delNotifiedFIFO_elt(elt);
+
+  reset_rrc_si_state(rrc_, &mac_nf_);
+
+  /* 1e) Standard Access UE (--iab-mt off) accepts SIB1 without iab-Support-r16 */
+  nr_rrc_set_iab_mt_mode(0, false, false, false);
+  NR_SIB1_t *legacy_sib1 = make_test_sib1(false, false);
+  EXPECT_TRUE(nr_rrc_process_sib1_iab(rrc_, &rrc_->perNB[0].SInfo, legacy_sib1, false));
+  EXPECT_TRUE(rrc_->perNB[0].SInfo.sib1_validity);
+  elt = pollNotifiedFIFO(&mac_nf_);
+  ASSERT_NE(elt, nullptr);
+  mac_msg = (nr_mac_rrc_message_t *)NotifiedFifoData(elt);
+  ASN_STRUCT_FREE(asn_DEF_NR_SIB1, mac_msg->payload.config_sib1.sib1);
+  delNotifiedFIFO_elt(elt);
+}
+
+/*
+ * Scenario 2 & 3: UL RRC encoding (RRCSetupComplete, UECapabilityInformation Rel-18, IABOtherInformation-r16)
+ */
+TEST_F(DurantaIabM2Test, UlRrcIabSetupCompleteCapAndOtherInfo)
+{
+  const char nas_bytes[] = {0x7e, 0x00, 0x41, 0x79};
+  uint8_t buf[256] = {0};
+
+  /* RRCSetupComplete v1610 iab-NodeIndication-r16 */
+  int len = do_RRCSetupComplete_iab(buf, sizeof(buf), 1, 1, true, UINT64_MAX, sizeof(nas_bytes), nas_bytes, true, false);
+  ASSERT_GT(len, 0);
+  NR_UL_DCCH_Message_t *ul_sc = nullptr;
+  ASSERT_EQ(uper_decode_complete(nullptr, &asn_DEF_NR_UL_DCCH_Message, (void **)&ul_sc, buf, (size_t)len).code, RC_OK);
+  NR_RRCSetupComplete_v1610_IEs_t *v1610 =
+      ul_sc->message.choice.c1->choice.rrcSetupComplete->criticalExtensions.choice.rrcSetupComplete->nonCriticalExtension;
+  ASSERT_NE(v1610, nullptr);
+  ASSERT_NE(v1610->iab_NodeIndication_r16, nullptr);
+  EXPECT_EQ(*v1610->iab_NodeIndication_r16, NR_RRCSetupComplete_v1610_IEs__iab_NodeIndication_r16_true);
+  ASN_STRUCT_FREE(asn_DEF_NR_UL_DCCH_Message, ul_sc);
+
+  /* RRCSetupComplete v1800 mobileIAB-NodeIndication-r18 */
+  len = do_RRCSetupComplete_iab(buf, sizeof(buf), 2, 1, true, UINT64_MAX, sizeof(nas_bytes), nas_bytes, false, true);
+  ASSERT_GT(len, 0);
+  ul_sc = nullptr;
+  ASSERT_EQ(uper_decode_complete(nullptr, &asn_DEF_NR_UL_DCCH_Message, (void **)&ul_sc, buf, (size_t)len).code, RC_OK);
+  NR_RRCSetupComplete_v1800_IEs_t *v1800 =
+      ul_sc->message.choice.c1->choice.rrcSetupComplete->criticalExtensions.choice.rrcSetupComplete
+          ->nonCriticalExtension->nonCriticalExtension->nonCriticalExtension->nonCriticalExtension;
+  ASSERT_NE(v1800, nullptr);
+  ASSERT_NE(v1800->mobileIAB_NodeIndication_r18, nullptr);
+  EXPECT_EQ(*v1800->mobileIAB_NodeIndication_r18, NR_RRCSetupComplete_v1800_IEs__mobileIAB_NodeIndication_r18_true);
+  ASN_STRUCT_FREE(asn_DEF_NR_UL_DCCH_Message, ul_sc);
+
+  /* IABOtherInformation-r16 UPER round-trip */
+  len = do_IABOtherInformation_r16(buf, sizeof(buf), 1, 1, 1);
+  ASSERT_GT(len, 0);
+  NR_UL_DCCH_Message_t *ul_other = nullptr;
+  ASSERT_EQ(uper_decode_complete(nullptr, &asn_DEF_NR_UL_DCCH_Message, (void **)&ul_other, buf, (size_t)len).code, RC_OK);
+  ASSERT_EQ(ul_other->message.present, NR_UL_DCCH_MessageType_PR_messageClassExtension);
+  ASSERT_EQ(ul_other->message.choice.messageClassExtension->choice.c2->present,
+            NR_UL_DCCH_MessageType__messageClassExtension__c2_PR_iabOtherInformation_r16);
+  NR_IAB_IP_AddressNumReq_r16_t *num_req =
+      ul_other->message.choice.messageClassExtension->choice.c2->choice.iabOtherInformation_r16
+          ->criticalExtensions.choice.iabOtherInformation_r16->ip_InfoType_r16.choice.iab_IP_Request_r16
+          ->iab_IPv4_AddressNumReq_r16;
+  ASSERT_NE(num_req, nullptr);
+  EXPECT_EQ(*num_req->f1_C_Traffic_NumReq_r16, 1L);
+  EXPECT_EQ(*num_req->f1_U_Traffic_NumReq_r16, 1L);
+  ASN_STRUCT_FREE(asn_DEF_NR_UL_DCCH_Message, ul_other);
+
+  /* Rel-18 IAB/mIAB UE Capability population + UPER encode/decode */
+  asn1cFreeStruc(asn_DEF_NR_UE_NR_Capability, rrc_->UECap.UE_NR_Capability);
+  nr_rrc_set_iab_mt_mode(0, true, true, false);
+  nr_rrc_populate_iab_ue_capability(rrc_);
+  ASSERT_NE(rrc_->UECap.UE_NR_Capability, nullptr);
+  uint8_t cap_buf[MAX_UE_NR_CAPABILITY_SIZE] = {0};
+  asn_enc_rval_t er = uper_encode_to_buffer(
+      &asn_DEF_NR_UE_NR_Capability, nullptr, rrc_->UECap.UE_NR_Capability, cap_buf, sizeof(cap_buf));
+  ASSERT_GT(er.encoded, 0);
+  NR_UE_NR_Capability_t *cap_dec = nullptr;
+  ASSERT_EQ(uper_decode_complete(
+                nullptr, &asn_DEF_NR_UE_NR_Capability, (void **)&cap_dec, cap_buf, (size_t)((er.encoded + 7) / 8))
+                .code,
+            RC_OK);
+  EXPECT_EQ(cap_dec->accessStratumRelease, NR_AccessStratumRelease_rel18);
+  NR_UE_NR_Capability_v1610_t *c1610 =
+      cap_dec->nonCriticalExtension->nonCriticalExtension->nonCriticalExtension->nonCriticalExtension
+          ->nonCriticalExtension->nonCriticalExtension;
+  ASSERT_NE(c1610->bap_Parameters_r16, nullptr);
+  EXPECT_EQ(*c1610->bap_Parameters_r16->flowControlRouting_ID_Based_r16,
+            NR_BAP_Parameters_r16__flowControlRouting_ID_Based_r16_supported);
+  NR_UE_NR_Capability_v1800_t *c1800 = c1610->nonCriticalExtension->nonCriticalExtension->nonCriticalExtension
+                                           ->nonCriticalExtension->nonCriticalExtension->nonCriticalExtension
+                                           ->nonCriticalExtension;
+  ASSERT_NE(c1800, nullptr);
+  ASSERT_NE(c1800->ul_TrafficInfo_r18, nullptr);
+  EXPECT_EQ(*c1800->ul_TrafficInfo_r18, NR_UE_NR_Capability_v1800__ul_TrafficInfo_r18_supported);
+  ASN_STRUCT_FREE(asn_DEF_NR_UE_NR_Capability, cap_dec);
+  asn1cFreeStruc(asn_DEF_NR_UE_NR_Capability, rrc_->UECap.UE_NR_Capability);
+}
+
+/*
+ * Scenario 4: DL RRCReconfiguration -> BAP, BH-RLC, MAC BH-LC, oaibap0 TUN, and clean release/teardown
+ */
+TEST_F(DurantaIabM2Test, RrcReconfigurationWiresBapRlcMacAndTeardownCleanly)
+{
+  nr_rrc_set_iab_mt_mode(0, true, false, false);
+
+  /* Build CellGroupConfig ext2 (bap-Address + bh-RLC-ChannelToAddModList eLCID 320) + ext4 (IAB-ResourceConfig-r17) */
+  NR_CellGroupConfig_t *cg = (NR_CellGroupConfig_t *)calloc_or_fail(1, sizeof(NR_CellGroupConfig_t));
+  cg->cellGroupId = 0;
+  const uint8_t mt_bap_addr[2] = {0x0a, 0x80};    /* 0x02a */
+  const uint8_t donor_bap_addr[2] = {0x00, 0x40}; /* 0x001 */
+  const uint8_t path_id[2] = {0x00, 0x40};        /* 0x001 */
+  const uint8_t ch_id_bytes[2] = {0x00, 0x01};    /* ch_id = 1 */
+
+  cg->ext2 = (decltype(cg->ext2))calloc_or_fail(1, sizeof(*cg->ext2));
+  cg->ext2->bap_Address_r16 = (BIT_STRING_t *)calloc_or_fail(1, sizeof(BIT_STRING_t));
+  init_bit_string(cg->ext2->bap_Address_r16, mt_bap_addr, sizeof(mt_bap_addr), 6);
+  cg->ext2->bh_RLC_ChannelToAddModList_r16 =
+      (decltype(cg->ext2->bh_RLC_ChannelToAddModList_r16))calloc_or_fail(
+          1, sizeof(*cg->ext2->bh_RLC_ChannelToAddModList_r16));
+
+  NR_BH_RLC_ChannelConfig_r16_t *bh_ch = (NR_BH_RLC_ChannelConfig_r16_t *)calloc_or_fail(1, sizeof(NR_BH_RLC_ChannelConfig_r16_t));
+  bh_ch->bh_LogicalChannelIdentity_r16 =
+      (NR_BH_LogicalChannelIdentity_r16_t *)calloc_or_fail(1, sizeof(NR_BH_LogicalChannelIdentity_r16_t));
+  bh_ch->bh_LogicalChannelIdentity_r16->present = NR_BH_LogicalChannelIdentity_r16_PR_bh_LogicalChannelIdentityExt_r16;
+  bh_ch->bh_LogicalChannelIdentity_r16->choice.bh_LogicalChannelIdentityExt_r16 = 320;
+  init_bit_string(&bh_ch->bh_RLC_ChannelID_r16, ch_id_bytes, sizeof(ch_id_bytes), 0);
+  ASN_SEQUENCE_ADD(&cg->ext2->bh_RLC_ChannelToAddModList_r16->list, bh_ch);
+
+  cg->ext4 = (decltype(cg->ext4))calloc_or_fail(1, sizeof(*cg->ext4));
+  cg->ext4->iab_ResourceConfigToAddModList_r17 =
+      (decltype(cg->ext4->iab_ResourceConfigToAddModList_r17))calloc_or_fail(
+          1, sizeof(*cg->ext4->iab_ResourceConfigToAddModList_r17));
+  NR_IAB_ResourceConfig_r17_t *res = (NR_IAB_ResourceConfig_r17_t *)calloc_or_fail(1, sizeof(NR_IAB_ResourceConfig_r17_t));
+  res->iab_ResourceConfigID_r17 = 42;
+  res->slotList_r17 = (decltype(res->slotList_r17))calloc_or_fail(1, sizeof(*res->slotList_r17));
+  long *slot0 = (long *)calloc_or_fail(1, sizeof(long));
+  *slot0 = 7;
+  ASN_SEQUENCE_ADD(&res->slotList_r17->list, slot0);
+  res->periodicitySlotList_r17 = (long *)calloc_or_fail(1, sizeof(long));
+  *res->periodicitySlotList_r17 = NR_IAB_ResourceConfig_r17__periodicitySlotList_r17_ms5;
+  ASN_SEQUENCE_ADD(&cg->ext4->iab_ResourceConfigToAddModList_r17->list, res);
+
+  void *cg_buf = nullptr;
+  ssize_t cg_len = uper_encode_to_new_buffer(&asn_DEF_NR_CellGroupConfig, nullptr, cg, &cg_buf);
+  ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, cg);
+  ASSERT_GT(cg_len, 0);
+
+  NR_RRCReconfiguration_t *reconf = (NR_RRCReconfiguration_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_t));
+  reconf->rrc_TransactionIdentifier = 1;
+  reconf->criticalExtensions.present = NR_RRCReconfiguration__criticalExtensions_PR_rrcReconfiguration;
+  NR_RRCReconfiguration_IEs_t *ies = (NR_RRCReconfiguration_IEs_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_IEs_t));
+  reconf->criticalExtensions.choice.rrcReconfiguration = ies;
+  NR_RRCReconfiguration_v1530_IEs_t *v1530 = (NR_RRCReconfiguration_v1530_IEs_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_v1530_IEs_t));
+  ies->nonCriticalExtension = v1530;
+  v1530->masterCellGroup = (OCTET_STRING_t *)calloc_or_fail(1, sizeof(OCTET_STRING_t));
+  ASSERT_EQ(OCTET_STRING_fromBuf(v1530->masterCellGroup, (const char *)cg_buf, (int)cg_len), 0);
+  free(cg_buf);
+
+  NR_RRCReconfiguration_v1540_IEs_t *v1540 = (NR_RRCReconfiguration_v1540_IEs_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_v1540_IEs_t));
+  v1530->nonCriticalExtension = v1540;
+  NR_RRCReconfiguration_v1560_IEs_t *v1560 = (NR_RRCReconfiguration_v1560_IEs_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_v1560_IEs_t));
+  v1540->nonCriticalExtension = v1560;
+  NR_RRCReconfiguration_v1610_IEs_t *v1610 = (NR_RRCReconfiguration_v1610_IEs_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_v1610_IEs_t));
+  v1560->nonCriticalExtension = v1610;
+
+  v1610->bap_Config_r16 = (NR_SetupRelease_BAP_Config_r16_t *)calloc_or_fail(1, sizeof(NR_SetupRelease_BAP_Config_r16_t));
+  v1610->bap_Config_r16->present = NR_SetupRelease_BAP_Config_r16_PR_setup;
+  NR_BAP_Config_r16_t *bap_cfg = (NR_BAP_Config_r16_t *)calloc_or_fail(1, sizeof(NR_BAP_Config_r16_t));
+  v1610->bap_Config_r16->choice.setup = bap_cfg;
+  bap_cfg->bap_Address_r16 = (BIT_STRING_t *)calloc_or_fail(1, sizeof(BIT_STRING_t));
+  init_bit_string(bap_cfg->bap_Address_r16, mt_bap_addr, sizeof(mt_bap_addr), 6);
+  bap_cfg->defaultUL_BAP_RoutingID_r16 = (NR_BAP_RoutingID_r16_t *)calloc_or_fail(1, sizeof(NR_BAP_RoutingID_r16_t));
+  init_bit_string(&bap_cfg->defaultUL_BAP_RoutingID_r16->bap_Address_r16, donor_bap_addr, sizeof(donor_bap_addr), 6);
+  init_bit_string(&bap_cfg->defaultUL_BAP_RoutingID_r16->bap_PathId_r16, path_id, sizeof(path_id), 6);
+  bap_cfg->defaultUL_BH_RLC_Channel_r16 = (NR_BH_RLC_ChannelID_r16_t *)calloc_or_fail(1, sizeof(NR_BH_RLC_ChannelID_r16_t));
+  init_bit_string(bap_cfg->defaultUL_BH_RLC_Channel_r16, ch_id_bytes, sizeof(ch_id_bytes), 0);
+  bap_cfg->flowControlFeedbackType_r16 = (long *)calloc_or_fail(1, sizeof(long));
+  *bap_cfg->flowControlFeedbackType_r16 = NR_BAP_Config_r16__flowControlFeedbackType_r16_perBH_RLC_Channel;
+
+  v1610->iab_IP_AddressConfigurationList_r16 =
+      (NR_IAB_IP_AddressConfigurationList_r16_t *)calloc_or_fail(1, sizeof(NR_IAB_IP_AddressConfigurationList_r16_t));
+  v1610->iab_IP_AddressConfigurationList_r16->iab_IP_AddressToAddModList_r16 =
+      (decltype(v1610->iab_IP_AddressConfigurationList_r16->iab_IP_AddressToAddModList_r16))calloc_or_fail(
+          1, sizeof(*v1610->iab_IP_AddressConfigurationList_r16->iab_IP_AddressToAddModList_r16));
+  NR_IAB_IP_AddressConfiguration_r16_t *ip_cfg = (NR_IAB_IP_AddressConfiguration_r16_t *)calloc_or_fail(1, sizeof(NR_IAB_IP_AddressConfiguration_r16_t));
+  ip_cfg->iab_IP_AddressIndex_r16 = 1;
+  ip_cfg->iab_IP_Address_r16 = (NR_IAB_IP_Address_r16_t *)calloc_or_fail(1, sizeof(NR_IAB_IP_Address_r16_t));
+  ip_cfg->iab_IP_Address_r16->present = NR_IAB_IP_Address_r16_PR_iPv4_Address_r16;
+  const uint8_t ipv4[4] = {10, 53, 3, 2};
+  init_bit_string(&ip_cfg->iab_IP_Address_r16->choice.iPv4_Address_r16, ipv4, sizeof(ipv4), 0);
+  ip_cfg->iab_IP_Usage_r16 = (NR_IAB_IP_Usage_r16_t *)calloc_or_fail(1, sizeof(NR_IAB_IP_Usage_r16_t));
+  *ip_cfg->iab_IP_Usage_r16 = NR_IAB_IP_Usage_r16_f1_C;
+  ASN_SEQUENCE_ADD(&v1610->iab_IP_AddressConfigurationList_r16->iab_IP_AddressToAddModList_r16->list, ip_cfg);
+
+  /* Execute RRC reconfiguration handler */
+  nr_rrc_iab_process_reconfiguration(rrc_, reconf, 0);
+  ASN_STRUCT_FREE(asn_DEF_NR_RRCReconfiguration, reconf);
+
+  /* Drain MAC input FIFO in MAC context (simulating MAC task consuming NR_MAC_RRC_CONFIG_CG) */
+  notifiedFIFO_elt_t *elt = pollNotifiedFIFO(&mac_nf_);
+  ASSERT_NE(elt, nullptr);
+  process_msg_rcc_to_mac((nr_mac_rrc_message_t *)NotifiedFifoData(elt), 0);
+  delNotifiedFIFO_elt(elt);
+
+  /* Verify BAP, BH-RLC, MAC BH-LC, IAB-ResourceConfig, and oaibap0 TUN */
+  EXPECT_TRUE(rrc_->iab_ctx.bap_initialized);
+  EXPECT_EQ(rrc_->iab_ctx.bap_entity.cfg.local_bap_address, 0x02a);
+  EXPECT_EQ(rrc_->iab_ctx.bap_entity.cfg.default_ul_next_hop, 0x001);
+  EXPECT_EQ(rrc_->iab_ctx.bap_entity.cfg.default_ul_bh_rlc_ch, 1);
+  EXPECT_GT(nr_rlc_bh_get_avail_buf_kb(0, 1), 0u);
+  EXPECT_GE(nr_mac_find_bh_lc_idx(mac_, 320), 0);
+  EXPECT_TRUE(rrc_->iab_ctx.iab_resources[0].active);
+  EXPECT_EQ(rrc_->iab_ctx.iab_resources[0].resource_cfg_id, 42);
+  ASSERT_EQ(rrc_->iab_ctx.iab_resources[0].num_slots, 1u);
+  EXPECT_EQ(rrc_->iab_ctx.iab_resources[0].slots[0], 7L);
+  EXPECT_TRUE(rrc_->iab_ctx.bap_tun_initialized);
+  EXPECT_STREQ(rrc_->iab_ctx.bap_tun.ifname, "oaibap0");
+  EXPECT_GE(rrc_->iab_ctx.bap_tun.num_addrs, 1u);
+
+  /* Verify release via second RRCReconfiguration */
+  auto *rel_cg = (NR_CellGroupConfig_t *)calloc_or_fail(1, sizeof(NR_CellGroupConfig_t));
+  rel_cg->cellGroupId = 0;
+  rel_cg->ext2 = (decltype(rel_cg->ext2))calloc_or_fail(1, sizeof(*rel_cg->ext2));
+  rel_cg->ext2->bh_RLC_ChannelToReleaseList_r16 =
+      (decltype(rel_cg->ext2->bh_RLC_ChannelToReleaseList_r16))calloc_or_fail(
+          1, sizeof(*rel_cg->ext2->bh_RLC_ChannelToReleaseList_r16));
+  auto *rel_ch = (NR_BH_RLC_ChannelID_r16_t *)calloc_or_fail(1, sizeof(NR_BH_RLC_ChannelID_r16_t));
+  init_bit_string(rel_ch, ch_id_bytes, sizeof(ch_id_bytes), 0);
+  ASN_SEQUENCE_ADD(&rel_cg->ext2->bh_RLC_ChannelToReleaseList_r16->list, rel_ch);
+  rel_cg->ext4 = (decltype(rel_cg->ext4))calloc_or_fail(1, sizeof(*rel_cg->ext4));
+  rel_cg->ext4->iab_ResourceConfigToReleaseList_r17 =
+      (decltype(rel_cg->ext4->iab_ResourceConfigToReleaseList_r17))calloc_or_fail(
+          1, sizeof(*rel_cg->ext4->iab_ResourceConfigToReleaseList_r17));
+  auto *rel_res = (NR_IAB_ResourceConfigID_r17_t *)calloc_or_fail(1, sizeof(NR_IAB_ResourceConfigID_r17_t));
+  *rel_res = 42;
+  ASN_SEQUENCE_ADD(&rel_cg->ext4->iab_ResourceConfigToReleaseList_r17->list, rel_res);
+
+  void *rel_cg_buf = nullptr;
+  ssize_t rel_cg_len = uper_encode_to_new_buffer(&asn_DEF_NR_CellGroupConfig, nullptr, rel_cg, &rel_cg_buf);
+  ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, rel_cg);
+  ASSERT_GT(rel_cg_len, 0);
+
+  auto *rel_reconf = (NR_RRCReconfiguration_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_t));
+  rel_reconf->rrc_TransactionIdentifier = 2;
+  rel_reconf->criticalExtensions.present = NR_RRCReconfiguration__criticalExtensions_PR_rrcReconfiguration;
+  rel_reconf->criticalExtensions.choice.rrcReconfiguration =
+      (NR_RRCReconfiguration_IEs_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_IEs_t));
+  rel_reconf->criticalExtensions.choice.rrcReconfiguration->nonCriticalExtension =
+      (NR_RRCReconfiguration_v1530_IEs_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_v1530_IEs_t));
+  rel_reconf->criticalExtensions.choice.rrcReconfiguration->nonCriticalExtension->masterCellGroup =
+      (OCTET_STRING_t *)calloc_or_fail(1, sizeof(OCTET_STRING_t));
+  ASSERT_EQ(OCTET_STRING_fromBuf(rel_reconf->criticalExtensions.choice.rrcReconfiguration->nonCriticalExtension->masterCellGroup,
+                                 (const char *)rel_cg_buf,
+                                 (int)rel_cg_len),
+            0);
+  free(rel_cg_buf);
+
+  nr_rrc_iab_process_reconfiguration(rrc_, rel_reconf, 0);
+  ASN_STRUCT_FREE(asn_DEF_NR_RRCReconfiguration, rel_reconf);
+
+  elt = pollNotifiedFIFO(&mac_nf_);
+  ASSERT_NE(elt, nullptr);
+  process_msg_rcc_to_mac((nr_mac_rrc_message_t *)NotifiedFifoData(elt), 0);
+  delNotifiedFIFO_elt(elt);
+
+  EXPECT_EQ(nr_mac_find_bh_lc_idx(mac_, 320), -1);
+  EXPECT_EQ(nr_rlc_bh_get_avail_buf_kb(0, 1), 0u);
+  EXPECT_FALSE(rrc_->iab_ctx.iab_resources[0].active);
+
+  /* Verify clean teardown */
+  nr_rrc_iab_teardown(rrc_);
+  EXPECT_FALSE(rrc_->iab_ctx.bap_tun_initialized);
+  EXPECT_FALSE(rrc_->iab_ctx.bap_initialized);
+}
+
+/*
+ * Scenario 5: NAS separation (TS 24.501 / TS 38.300)
+ * - --iab-mt completes 5GS Registration without emitting NAS_PDU_SESSION_REQ or creating oaitun_ue1
+ * - Standard Access UE still emits NAS_PDU_SESSION_REQ on Registration Accept
+ */
+TEST_F(DurantaIabM2Test, NasSeparationSuppressesPduSessionForIabMt)
+{
+  nr_ue_nas_t *nas = get_ue_nas_info(0);
+  ASSERT_NE(nas, nullptr);
+  ASSERT_NE(nas->uicc, nullptr);
+
+  /* Ensure at least 1 configured PDU session in UICC for testing */
+  bool allocated_dnn = false;
+  if (nas->uicc->n_pdu_sessions == 0) {
+    nas->uicc->n_pdu_sessions = 1;
+    nas->uicc->pdu_sessions[0].id = 1;
+    nas->uicc->pdu_sessions[0].type = PDU_SESSION_TYPE_IPV4;
+    nas->uicc->pdu_sessions[0].nssai.sst = 1;
+    nas->uicc->pdu_sessions[0].nssai.sd = 0xffffff;
+    nas->uicc->pdu_sessions[0].dnn = strdup("internet");
+    allocated_dnn = true;
+  }
+
+  /* Security-protected wrapper (7B) + plain 5GMM Registration Accept (3B) + Registration Accept payload */
+  const uint8_t reg_accept_pdu[] = {
+      0x7e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* security protected header (7B) */
+      0x7e, 0x00, 0x42,                         /* 5GMM header: Registration Accept */
+      0x01, 0x01,                               /* 5GS Registration Result */
+      0x77, 0x00, 0x0B, 0xF2, 0x00, 0xF1, 0x10, 0x02, 0x00, 0x41, 0xB0, 0x20, 0x78, 0x06, /* 5G-GUTI */
+      0x15, 0x02, 0x01, 0x01                    /* Allowed N-SSAI: SST=1 */
+  };
+
+  auto poll_one = [](task_id_t tid) -> MessageDef * {
+    MessageDef *m = nullptr;
+    itti_poll_msg(tid, &m);
+    return m;
+  };
+
+  /* Drain any stale messages */
+  while (MessageDef *m = poll_one(TASK_NAS_NRUE)) {
+    itti_free(ITTI_MSG_ORIGIN_ID(m), m);
+  }
+  while (MessageDef *m = poll_one(TASK_RRC_NRUE)) {
+    itti_free(ITTI_MSG_ORIGIN_ID(m), m);
+  }
+
+  bool created_sec_ctx = false;
+  if (!nas->security_container) {
+    nas->security_container = stream_security_container_init(0, 0, nas->security.knas_enc, nas->security.knas_int);
+    created_sec_ctx = true;
+  }
+
+  /* 5a) IAB-MT mode: Registration completes, NO NAS_PDU_SESSION_REQ, NO oaitun_ue1 */
+  nas_set_iab_mt_mode(0, true, false, false);
+  EXPECT_FALSE(nas_should_request_pdu_session(nas));
+  nas_handle_registration_accept_msg(nas, reg_accept_pdu, sizeof(reg_accept_pdu));
+  EXPECT_EQ(nas->fiveGMM_state, FGS_REGISTERED);
+  EXPECT_EQ(nas->pdu_tun[1].sock, -1);
+  EXPECT_EQ(nas->psi_status[1], PDU_SESSION_INACTIVE);
+
+  bool saw_pdu_session_req = false;
+  while (MessageDef *m = poll_one(TASK_NAS_NRUE)) {
+    if (ITTI_MSG_ID(m) == NAS_PDU_SESSION_REQ) {
+      saw_pdu_session_req = true;
+    }
+    itti_free(ITTI_MSG_ORIGIN_ID(m), m);
+  }
+  EXPECT_FALSE(saw_pdu_session_req);
+  while (MessageDef *m = poll_one(TASK_RRC_NRUE)) {
+    if (ITTI_MSG_ID(m) == NAS_UPLINK_DATA_REQ) {
+      free(NAS_UPLINK_DATA_REQ(m).nasMsg.nas_data);
+    }
+    itti_free(ITTI_MSG_ORIGIN_ID(m), m);
+  }
+
+  /* 5b) Standard Access UE mode: emits NAS_PDU_SESSION_REQ */
+  free(nas->guti);
+  nas->guti = nullptr;
+  nas_set_iab_mt_mode(0, false, false, false);
+  EXPECT_TRUE(nas_should_request_pdu_session(nas));
+  nas_handle_registration_accept_msg(nas, reg_accept_pdu, sizeof(reg_accept_pdu));
+
+  saw_pdu_session_req = false;
+  while (MessageDef *m = poll_one(TASK_NAS_NRUE)) {
+    if (ITTI_MSG_ID(m) == NAS_PDU_SESSION_REQ) {
+      saw_pdu_session_req = true;
+    }
+    itti_free(ITTI_MSG_ORIGIN_ID(m), m);
+  }
+  EXPECT_TRUE(saw_pdu_session_req);
+  while (MessageDef *m = poll_one(TASK_RRC_NRUE)) {
+    if (ITTI_MSG_ID(m) == NAS_UPLINK_DATA_REQ) {
+      free(NAS_UPLINK_DATA_REQ(m).nasMsg.nas_data);
+    }
+    itti_free(ITTI_MSG_ORIGIN_ID(m), m);
+  }
+  free(nas->guti);
+  nas->guti = nullptr;
+  if (created_sec_ctx) {
+    stream_security_container_delete(nas->security_container);
+    nas->security_container = nullptr;
+  }
+  if (allocated_dnn) {
+    free(nas->uicc->pdu_sessions[0].dnn);
+    nas->uicc->pdu_sessions[0].dnn = nullptr;
+    nas->uicc->n_pdu_sessions = 0;
+  }
+}
+
+/*
+ * DEFECT-3 regression: multi-PLMN SIB1 matching against exact selected_plmn_identity
+ */
+TEST_F(DurantaIabM2Test, Defect3MultiPlmnSib1ExactMatch)
+{
+  const NR_PLMN_IdentityInfo_t *matched_info = nullptr;
+  const NR_PLMN_Identity_t *matched_plmn = nullptr;
+
+  /* Case A: plmn_IdentityInfoList[0]=001/02 (NO iab-Support-r16), plmn_IdentityInfoList[1]=001/01 (WITH iab-Support-r16) */
+  NR_SIB1_t *case_a =
+      make_test_sib1_entries(make_plmn_info_with_mnc(2L, false, false), make_plmn_info_with_mnc(1L, true, false));
+  nr_rrc_set_iab_mt_mode(0, true, false, false);
+
+  rrc_->selected_plmn_identity = 1;
+  EXPECT_FALSE(nr_rrc_sib1_supports_iab(rrc_, case_a, &matched_info, &matched_plmn));
+  ASSERT_NE(matched_plmn, nullptr);
+  EXPECT_EQ(*matched_plmn->mnc.list.array[1], 2L);
+
+  rrc_->selected_plmn_identity = 2;
+  EXPECT_TRUE(nr_rrc_sib1_supports_iab(rrc_, case_a, &matched_info, &matched_plmn));
+  ASSERT_NE(matched_plmn, nullptr);
+  EXPECT_EQ(*matched_plmn->mnc.list.array[1], 1L);
+
+  /* Also verify nr_rrc_process_sib1_iab() rejects selected_plmn_identity=1 and accepts selected_plmn_identity=2 */
+  rrc_->selected_plmn_identity = 1;
+  EXPECT_FALSE(nr_rrc_process_sib1_iab(rrc_, &rrc_->perNB[0].SInfo, case_a, false));
+  EXPECT_FALSE(rrc_->perNB[0].SInfo.sib1_validity);
+
+  NR_SIB1_t *case_a_accept =
+      make_test_sib1_entries(make_plmn_info_with_mnc(2L, false, false), make_plmn_info_with_mnc(1L, true, false));
+  rrc_->selected_plmn_identity = 2;
+  EXPECT_TRUE(nr_rrc_process_sib1_iab(rrc_, &rrc_->perNB[0].SInfo, case_a_accept, false));
+  EXPECT_TRUE(rrc_->perNB[0].SInfo.sib1_validity);
+  ASSERT_NE(get_ue_nas_info(0)->sn_id, nullptr);
+  EXPECT_EQ(get_ue_nas_info(0)->sn_id->mnc, 1);
+  reset_rrc_si_state(rrc_, &mac_nf_);
+
+  /* Case B (reversed): plmn[0]=001/01 (WITH iab-Support-r16), plmn[1]=001/02 (NO iab-Support-r16) */
+  NR_SIB1_t *case_b =
+      make_test_sib1_entries(make_plmn_info_with_mnc(1L, true, false), make_plmn_info_with_mnc(2L, false, false));
+  rrc_->selected_plmn_identity = 1;
+  EXPECT_TRUE(nr_rrc_sib1_supports_iab(rrc_, case_b, &matched_info, &matched_plmn));
+  EXPECT_EQ(*matched_plmn->mnc.list.array[1], 1L);
+  rrc_->selected_plmn_identity = 2;
+  EXPECT_FALSE(nr_rrc_sib1_supports_iab(rrc_, case_b, &matched_info, &matched_plmn));
+  EXPECT_EQ(*matched_plmn->mnc.list.array[1], 2L);
+  ASN_STRUCT_FREE(asn_DEF_NR_SIB1, case_b);
+
+  /* Standard Access UE on multi-PLMN SIB1 with selected_plmn_identity=2 also resolves 2nd PLMN entry */
+  nr_rrc_set_iab_mt_mode(0, false, false, false);
+  NR_SIB1_t *std_multi =
+      make_test_sib1_entries(make_plmn_info_with_mnc(2L, false, false), make_plmn_info_with_mnc(1L, false, false));
+  rrc_->selected_plmn_identity = 2;
+  EXPECT_TRUE(nr_rrc_sib1_supports_iab(rrc_, std_multi, &matched_info, &matched_plmn));
+  ASSERT_NE(matched_plmn, nullptr);
+  EXPECT_EQ(*matched_plmn->mnc.list.array[1], 1L);
+  ASN_STRUCT_FREE(asn_DEF_NR_SIB1, std_multi);
+}
+
+/*
+ * DEFECT-4 regression:
+ * - Valid 10-bit bap_Address_r16 == 0 is preserved across CellGroupConfig.ext2.bap_Address_r16 = 5
+ * - Subsequent RRCReconfiguration updates BAP config in place under lock without destroying live bap_entity/routes
+ */
+TEST_F(DurantaIabM2Test, Defect4BapZeroAddressAndLiveReconfigPreservesRoutes)
+{
+  nr_rrc_set_iab_mt_mode(0, true, false, false);
+
+  auto encode_cg_with_bap = [](uint16_t bap_addr10) -> OCTET_STRING_t * {
+    NR_CellGroupConfig_t *cg = (NR_CellGroupConfig_t *)calloc_or_fail(1, sizeof(NR_CellGroupConfig_t));
+    cg->cellGroupId = 0;
+    cg->ext2 = (decltype(cg->ext2))calloc_or_fail(1, sizeof(*cg->ext2));
+    cg->ext2->bap_Address_r16 = (BIT_STRING_t *)calloc_or_fail(1, sizeof(BIT_STRING_t));
+    const uint8_t bytes[2] = {(uint8_t)((bap_addr10 >> 2) & 0xffU), (uint8_t)((bap_addr10 & 0x03U) << 6)};
+    init_bit_string(cg->ext2->bap_Address_r16, bytes, sizeof(bytes), 6);
+    void *cg_buf = nullptr;
+    ssize_t cg_len = uper_encode_to_new_buffer(&asn_DEF_NR_CellGroupConfig, nullptr, cg, &cg_buf);
+    ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, cg);
+    EXPECT_GT(cg_len, 0);
+    auto *os = (OCTET_STRING_t *)calloc_or_fail(1, sizeof(OCTET_STRING_t));
+    EXPECT_EQ(OCTET_STRING_fromBuf(os, (const char *)cg_buf, (int)cg_len), 0);
+    free(cg_buf);
+    return os;
+  };
+
+  auto make_bap_reconfig = [&](bool include_bap_addr,
+                               uint16_t bap_addr10,
+                               uint16_t def_ul_addr10,
+                               uint16_t def_ul_path10,
+                               uint16_t def_ul_ch,
+                               bool include_ip_tun,
+                               OCTET_STRING_t *master_cg) -> NR_RRCReconfiguration_t * {
+    auto *reconf = (NR_RRCReconfiguration_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_t));
+    reconf->rrc_TransactionIdentifier = 1;
+    reconf->criticalExtensions.present = NR_RRCReconfiguration__criticalExtensions_PR_rrcReconfiguration;
+    auto *ies = (NR_RRCReconfiguration_IEs_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_IEs_t));
+    reconf->criticalExtensions.choice.rrcReconfiguration = ies;
+    auto *v1530 = (NR_RRCReconfiguration_v1530_IEs_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_v1530_IEs_t));
+    ies->nonCriticalExtension = v1530;
+    v1530->masterCellGroup = master_cg;
+    auto *v1540 = (NR_RRCReconfiguration_v1540_IEs_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_v1540_IEs_t));
+    v1530->nonCriticalExtension = v1540;
+    auto *v1560 = (NR_RRCReconfiguration_v1560_IEs_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_v1560_IEs_t));
+    v1540->nonCriticalExtension = v1560;
+    auto *v1610 = (NR_RRCReconfiguration_v1610_IEs_t *)calloc_or_fail(1, sizeof(NR_RRCReconfiguration_v1610_IEs_t));
+    v1560->nonCriticalExtension = v1610;
+
+    v1610->bap_Config_r16 = (NR_SetupRelease_BAP_Config_r16_t *)calloc_or_fail(1, sizeof(NR_SetupRelease_BAP_Config_r16_t));
+    v1610->bap_Config_r16->present = NR_SetupRelease_BAP_Config_r16_PR_setup;
+    auto *bap_cfg = (NR_BAP_Config_r16_t *)calloc_or_fail(1, sizeof(NR_BAP_Config_r16_t));
+    v1610->bap_Config_r16->choice.setup = bap_cfg;
+    if (include_bap_addr) {
+      bap_cfg->bap_Address_r16 = (BIT_STRING_t *)calloc_or_fail(1, sizeof(BIT_STRING_t));
+      const uint8_t bap_bytes[2] = {(uint8_t)((bap_addr10 >> 2) & 0xffU), (uint8_t)((bap_addr10 & 0x03U) << 6)};
+      init_bit_string(bap_cfg->bap_Address_r16, bap_bytes, sizeof(bap_bytes), 6);
+    }
+    bap_cfg->defaultUL_BAP_RoutingID_r16 = (NR_BAP_RoutingID_r16_t *)calloc_or_fail(1, sizeof(NR_BAP_RoutingID_r16_t));
+    const uint8_t ul_addr_bytes[2] = {(uint8_t)((def_ul_addr10 >> 2) & 0xffU), (uint8_t)((def_ul_addr10 & 0x03U) << 6)};
+    const uint8_t ul_path_bytes[2] = {(uint8_t)((def_ul_path10 >> 2) & 0xffU), (uint8_t)((def_ul_path10 & 0x03U) << 6)};
+    init_bit_string(&bap_cfg->defaultUL_BAP_RoutingID_r16->bap_Address_r16, ul_addr_bytes, sizeof(ul_addr_bytes), 6);
+    init_bit_string(&bap_cfg->defaultUL_BAP_RoutingID_r16->bap_PathId_r16, ul_path_bytes, sizeof(ul_path_bytes), 6);
+    bap_cfg->defaultUL_BH_RLC_Channel_r16 = (NR_BH_RLC_ChannelID_r16_t *)calloc_or_fail(1, sizeof(NR_BH_RLC_ChannelID_r16_t));
+    const uint8_t ch_bytes[2] = {(uint8_t)(def_ul_ch >> 8), (uint8_t)(def_ul_ch & 0xffU)};
+    init_bit_string(bap_cfg->defaultUL_BH_RLC_Channel_r16, ch_bytes, sizeof(ch_bytes), 0);
+
+    if (include_ip_tun) {
+      v1610->iab_IP_AddressConfigurationList_r16 =
+          (NR_IAB_IP_AddressConfigurationList_r16_t *)calloc_or_fail(1, sizeof(NR_IAB_IP_AddressConfigurationList_r16_t));
+      v1610->iab_IP_AddressConfigurationList_r16->iab_IP_AddressToAddModList_r16 =
+          (decltype(v1610->iab_IP_AddressConfigurationList_r16->iab_IP_AddressToAddModList_r16))calloc_or_fail(
+              1, sizeof(*v1610->iab_IP_AddressConfigurationList_r16->iab_IP_AddressToAddModList_r16));
+      auto *ip_cfg = (NR_IAB_IP_AddressConfiguration_r16_t *)calloc_or_fail(1, sizeof(NR_IAB_IP_AddressConfiguration_r16_t));
+      ip_cfg->iab_IP_AddressIndex_r16 = 1;
+      ip_cfg->iab_IP_Address_r16 = (NR_IAB_IP_Address_r16_t *)calloc_or_fail(1, sizeof(NR_IAB_IP_Address_r16_t));
+      ip_cfg->iab_IP_Address_r16->present = NR_IAB_IP_Address_r16_PR_iPv4_Address_r16;
+      const uint8_t ipv4[4] = {10, 53, 3, 2};
+      init_bit_string(&ip_cfg->iab_IP_Address_r16->choice.iPv4_Address_r16, ipv4, sizeof(ipv4), 0);
+      ASN_SEQUENCE_ADD(&v1610->iab_IP_AddressConfigurationList_r16->iab_IP_AddressToAddModList_r16->list, ip_cfg);
+    }
+    return reconf;
+  };
+
+  /* 1st RRCReconfiguration: bap_Address_r16 = 0, live oaibap0 TUN, and CellGroupConfig ext2 bap_Address_r16 = 5 */
+  NR_RRCReconfiguration_t *reconf1 = make_bap_reconfig(true, 0, 1, 1, 1, true, encode_cg_with_bap(5));
+  nr_rrc_iab_process_reconfiguration(rrc_, reconf1, 0);
+  ASN_STRUCT_FREE(asn_DEF_NR_RRCReconfiguration, reconf1);
+
+  notifiedFIFO_elt_t *elt = pollNotifiedFIFO(&mac_nf_);
+  if (elt) {
+    auto *msg = (nr_mac_rrc_message_t *)NotifiedFifoData(elt);
+    ASN_STRUCT_FREE(asn_DEF_NR_CellGroupConfig, msg->payload.config_cg.cellGroupConfig);
+    delNotifiedFIFO_elt(elt);
+  }
+
+  EXPECT_TRUE(rrc_->iab_ctx.bap_initialized);
+  EXPECT_TRUE(rrc_->iab_ctx.bap_address_configured);
+  EXPECT_EQ(rrc_->iab_ctx.local_bap_address, 0);
+  EXPECT_EQ(rrc_->iab_ctx.bap_entity.cfg.local_bap_address, 0);
+  EXPECT_EQ(rrc_->iab_ctx.bap_entity.routing.local_bap_addr, 0);
+  EXPECT_TRUE(rrc_->iab_ctx.bap_tun_initialized);
+
+  /* Install custom BAP route that must survive a subsequent live BAP-Config-r16 update */
+  const nr_bap_routing_id_t custom_route = {.bap_address = 0x111, .path_id = 3};
+  ASSERT_EQ(nr_bap_entity_add_route(&rrc_->iab_ctx.bap_entity, &custom_route, 0x002), 0);
+  ASSERT_TRUE(nr_bap_routing_has_route_for_id(&rrc_->iab_ctx.bap_entity.routing, &custom_route));
+
+  /* 2nd RRCReconfiguration while oaibap0 TUN thread is active */
+  NR_RRCReconfiguration_t *reconf2 = make_bap_reconfig(false, 0, 3, 2, 2, false, nullptr);
+  nr_rrc_iab_process_reconfiguration(rrc_, reconf2, 0);
+  ASN_STRUCT_FREE(asn_DEF_NR_RRCReconfiguration, reconf2);
+
+  EXPECT_TRUE(rrc_->iab_ctx.bap_initialized);
+  EXPECT_EQ(rrc_->iab_ctx.local_bap_address, 0);
+  EXPECT_EQ(rrc_->iab_ctx.bap_entity.cfg.local_bap_address, 0);
+  EXPECT_EQ(rrc_->iab_ctx.bap_entity.cfg.default_ul_next_hop, 3);
+  EXPECT_EQ(rrc_->iab_ctx.bap_entity.cfg.default_ul_routing_id.path_id, 2);
+  EXPECT_EQ(rrc_->iab_ctx.bap_entity.cfg.default_ul_bh_rlc_ch, 2);
+  EXPECT_TRUE(nr_bap_routing_has_route_for_id(&rrc_->iab_ctx.bap_entity.routing, &custom_route));
+
+  nr_rrc_iab_teardown(rrc_);
+  EXPECT_FALSE(rrc_->iab_ctx.bap_address_configured);
+  EXPECT_FALSE(rrc_->iab_ctx.bap_initialized);
+  EXPECT_FALSE(rrc_->iab_ctx.bap_tun_initialized);
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+  testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

@@ -104,6 +104,23 @@ int do_RRCSetupComplete(uint8_t *buffer,
                         const int dedicatedInfoNASLength,
                         const char *dedicatedInfoNAS);
 
+int do_RRCSetupComplete_iab(uint8_t *buffer,
+                            size_t buffer_size,
+                            const uint8_t Transaction_id,
+                            uint8_t sel_plmn_id,
+                            bool is_rrc_connection_setup,
+                            uint64_t fiveG_S_TMSI,
+                            const int dedicatedInfoNASLength,
+                            const char *dedicatedInfoNAS,
+                            bool iab_node_ind,
+                            bool mobile_iab_node_ind);
+
+int do_IABOtherInformation_r16(uint8_t *buffer,
+                               size_t buffer_size,
+                               const uint8_t transaction_id,
+                               long f1_c_num_req,
+                               long f1_u_num_req);
+
 int do_NR_MeasConfig(const NR_MeasConfig_t *measconfig, uint8_t *buf, int buf_size);
 
 int do_NR_MeasurementTimingConfiguration(const NR_MeasurementTimingConfiguration_t *mtc, uint8_t *buf, int buf_size);

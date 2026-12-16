@@ -68,6 +68,13 @@
 #include "NR_HandoverPreparationInformation-IEs.h"
 #include "NR_HandoverCommand.h"
 #include "NR_UE-CapabilityRAT-ContainerList.h"
+#include "NR_RRCSetupComplete-v1610-IEs.h"
+#include "NR_RRCSetupComplete-v1690-IEs.h"
+#include "NR_RRCSetupComplete-v1700-IEs.h"
+#include "NR_RRCSetupComplete-v1800-IEs.h"
+#include "NR_IABOtherInformation-r16.h"
+#include "NR_IABOtherInformation-r16-IEs.h"
+#include "NR_IAB-IP-AddressNumReq-r16.h"
 #include "common/utils/nr/nr_common.h"
 #if defined(NR_Rel16)
   #include "NR_SCS-SpecificCarrier.h"
@@ -819,14 +826,16 @@ int do_NR_RRCReconfigurationComplete(uint8_t *buffer, size_t buffer_size, const 
   return((enc_rval.encoded+7)/8);
 }
 
-int do_RRCSetupComplete(uint8_t *buffer,
-                        size_t buffer_size,
-                        const uint8_t Transaction_id,
-                        uint8_t sel_plmn_id,
-                        bool is_rrc_connection_setup,
-                        uint64_t fiveG_s_tmsi,
-                        const int dedicatedInfoNASLength,
-                        const char *dedicatedInfoNAS)
+int do_RRCSetupComplete_iab(uint8_t *buffer,
+                            size_t buffer_size,
+                            const uint8_t Transaction_id,
+                            uint8_t sel_plmn_id,
+                            bool is_rrc_connection_setup,
+                            uint64_t fiveG_s_tmsi,
+                            const int dedicatedInfoNASLength,
+                            const char *dedicatedInfoNAS,
+                            bool iab_node_ind,
+                            bool mobile_iab_node_ind)
 {
   NR_UL_DCCH_Message_t ul_dcch_msg = {0};
   ul_dcch_msg.message.present = NR_UL_DCCH_MessageType_PR_c1;
@@ -868,6 +877,26 @@ int do_RRCSetupComplete(uint8_t *buffer,
 
   memset(&ies->dedicatedNAS_Message,0,sizeof(OCTET_STRING_t));
   OCTET_STRING_fromBuf(&ies->dedicatedNAS_Message, dedicatedInfoNAS, dedicatedInfoNASLength);
+
+  if (iab_node_ind || mobile_iab_node_ind) {
+    NR_RRCSetupComplete_v1610_IEs_t *v1610 = CALLOC(1, sizeof(*v1610));
+    ies->nonCriticalExtension = v1610;
+    if (iab_node_ind) {
+      v1610->iab_NodeIndication_r16 = CALLOC(1, sizeof(*v1610->iab_NodeIndication_r16));
+      *v1610->iab_NodeIndication_r16 = NR_RRCSetupComplete_v1610_IEs__iab_NodeIndication_r16_true;
+    }
+    if (mobile_iab_node_ind) {
+      NR_RRCSetupComplete_v1690_IEs_t *v1690 = CALLOC(1, sizeof(*v1690));
+      NR_RRCSetupComplete_v1700_IEs_t *v1700 = CALLOC(1, sizeof(*v1700));
+      NR_RRCSetupComplete_v1800_IEs_t *v1800 = CALLOC(1, sizeof(*v1800));
+      v1610->nonCriticalExtension = v1690;
+      v1690->nonCriticalExtension = v1700;
+      v1700->nonCriticalExtension = v1800;
+      v1800->mobileIAB_NodeIndication_r18 = CALLOC(1, sizeof(*v1800->mobileIAB_NodeIndication_r18));
+      *v1800->mobileIAB_NodeIndication_r18 = NR_RRCSetupComplete_v1800_IEs__mobileIAB_NodeIndication_r18_true;
+    }
+  }
+
   if ( LOG_DEBUGFLAG(DEBUG_ASN1) ) {
     xer_fprint(stdout, &asn_DEF_NR_UL_DCCH_Message, (void *)&ul_dcch_msg);
   }
@@ -883,6 +912,83 @@ int do_RRCSetupComplete(uint8_t *buffer,
 
   ASN_STRUCT_FREE_CONTENTS_ONLY(asn_DEF_NR_UL_DCCH_Message, &ul_dcch_msg);
   return((enc_rval.encoded+7)/8);
+}
+
+int do_RRCSetupComplete(uint8_t *buffer,
+                        size_t buffer_size,
+                        const uint8_t Transaction_id,
+                        uint8_t sel_plmn_id,
+                        bool is_rrc_connection_setup,
+                        uint64_t fiveG_s_tmsi,
+                        const int dedicatedInfoNASLength,
+                        const char *dedicatedInfoNAS)
+{
+  return do_RRCSetupComplete_iab(buffer,
+                                 buffer_size,
+                                 Transaction_id,
+                                 sel_plmn_id,
+                                 is_rrc_connection_setup,
+                                 fiveG_s_tmsi,
+                                 dedicatedInfoNASLength,
+                                 dedicatedInfoNAS,
+                                 false,
+                                 false);
+}
+
+int do_IABOtherInformation_r16(uint8_t *buffer,
+                               size_t buffer_size,
+                               const uint8_t transaction_id,
+                               long f1_c_num_req,
+                               long f1_u_num_req)
+{
+  if (!buffer || buffer_size == 0)
+    return -1;
+
+  NR_UL_DCCH_Message_t ul_dcch_msg = {0};
+  ul_dcch_msg.message.present = NR_UL_DCCH_MessageType_PR_messageClassExtension;
+  ul_dcch_msg.message.choice.messageClassExtension = CALLOC(1, sizeof(*ul_dcch_msg.message.choice.messageClassExtension));
+  ul_dcch_msg.message.choice.messageClassExtension->present = NR_UL_DCCH_MessageType__messageClassExtension_PR_c2;
+  ul_dcch_msg.message.choice.messageClassExtension->choice.c2 =
+      CALLOC(1, sizeof(*ul_dcch_msg.message.choice.messageClassExtension->choice.c2));
+  ul_dcch_msg.message.choice.messageClassExtension->choice.c2->present =
+      NR_UL_DCCH_MessageType__messageClassExtension__c2_PR_iabOtherInformation_r16;
+
+  NR_IABOtherInformation_r16_t *iab_info = CALLOC(1, sizeof(*iab_info));
+  ul_dcch_msg.message.choice.messageClassExtension->choice.c2->choice.iabOtherInformation_r16 = iab_info;
+  iab_info->dummy = transaction_id & 0x3;
+  iab_info->criticalExtensions.present = NR_IABOtherInformation_r16__criticalExtensions_PR_iabOtherInformation_r16;
+
+  NR_IABOtherInformation_r16_IEs_t *iab_ies = CALLOC(1, sizeof(*iab_ies));
+  iab_info->criticalExtensions.choice.iabOtherInformation_r16 = iab_ies;
+  iab_ies->ip_InfoType_r16.present = NR_IABOtherInformation_r16_IEs__ip_InfoType_r16_PR_iab_IP_Request_r16;
+  iab_ies->ip_InfoType_r16.choice.iab_IP_Request_r16 =
+      CALLOC(1, sizeof(*iab_ies->ip_InfoType_r16.choice.iab_IP_Request_r16));
+
+  NR_IAB_IP_AddressNumReq_r16_t *num_req = CALLOC(1, sizeof(*num_req));
+  if (f1_c_num_req > 0) {
+    num_req->f1_C_Traffic_NumReq_r16 = CALLOC(1, sizeof(long));
+    *num_req->f1_C_Traffic_NumReq_r16 = f1_c_num_req;
+  }
+  if (f1_u_num_req > 0) {
+    num_req->f1_U_Traffic_NumReq_r16 = CALLOC(1, sizeof(long));
+    *num_req->f1_U_Traffic_NumReq_r16 = f1_u_num_req;
+  }
+  iab_ies->ip_InfoType_r16.choice.iab_IP_Request_r16->iab_IPv4_AddressNumReq_r16 = num_req;
+
+  if (LOG_DEBUGFLAG(DEBUG_ASN1)) {
+    xer_fprint(stdout, &asn_DEF_NR_UL_DCCH_Message, (void *)&ul_dcch_msg);
+  }
+
+  asn_enc_rval_t enc_rval =
+      uper_encode_to_buffer(&asn_DEF_NR_UL_DCCH_Message, NULL, (void *)&ul_dcch_msg, buffer, buffer_size);
+  ASN_STRUCT_FREE_CONTENTS_ONLY(asn_DEF_NR_UL_DCCH_Message, &ul_dcch_msg);
+  if (enc_rval.encoded <= 0) {
+    LOG_E(NR_RRC, "ASN1 encoding failed for IABOtherInformation-r16\n");
+    return -1;
+  }
+  int encoded_bytes = (int)((enc_rval.encoded + 7) / 8);
+  LOG_D(NR_RRC, "IABOtherInformation-r16 Encoded %zd bits (%d bytes)\n", enc_rval.encoded, encoded_bytes);
+  return encoded_bytes;
 }
 
 // This function is implemented for event A2/A3 and periodical report

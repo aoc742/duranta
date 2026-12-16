@@ -38,6 +38,9 @@ extern uint16_t ue_id_g;
 #define  CONFIG_HLP_PDSCH_MIMO_RX         "multi-layer PDSCH receiver: mmse (default), ml (2-layer QPSK..64QAM), lbest (2-layer up to 256QAM)\n"
 #define  CONFIG_HLP_RX2TX                  "Defines ue capability in slots to produce an UL feedback from its relative DL meassage (DCI->ULSCH or PDSCH->PUCCH)"
 #define  CONFIG_HLP_SL_SYNCSOURCEUE        "Sidelink UE acts as SYNC REF UE"
+#define  CONFIG_HLP_IAB_MT                "Enable 3GPP Rel-16/17/18 IAB-MT mode (default 0)\n"
+#define  CONFIG_HLP_MIAB_MT               "Enable 3GPP Rel-18 Mobile IAB-MT mode (implies --iab-mt, default 0)\n"
+#define  CONFIG_HLP_IAB_ALLOW_NAS_PDU     "Allow NAS PDU Session Establishment and oaitun_ue1 in IAB-MT mode (default 0)\n"
 
 /***************************************************************************************************************************************/
 /* command line options definitions, CMDLINE_XXXX_DESC macros are used to initialize paramdef_t arrays which are then used as argument
@@ -94,6 +97,9 @@ extern uint16_t ue_id_g;
   {"sync-ref",                     CONFIG_HLP_SL_SYNCSOURCEUE, 0,               .uptr=&(nrUE_params.sync_ref),               .defuintval=0,     TYPE_UINT32,   0}, \
   {"ue-start-spacing",             CONFIG_HLP_UE_START_SPACING, 0,              .iptr=&nrUE_params.ue_start_spacing_ms,      .defintval=0,      TYPE_INT,      0}, \
   {"pdsch-mimo-receiver",          CONFIG_HLP_PDSCH_MIMO_RX,   0,               .strptr=&nrUE_params.pdsch_mimo_receiver,    .defstrval="mmse", TYPE_STRING,   0}, \
+  {"iab-mt",                       CONFIG_HLP_IAB_MT,          PARAMFLAG_BOOL,  .iptr=&nrUE_params.iab_mt_mode,             .defintval=0,      TYPE_INT,      0}, \
+  {"miab-mt",                      CONFIG_HLP_MIAB_MT,         PARAMFLAG_BOOL,  .iptr=&nrUE_params.miab_mt_mode,            .defintval=0,      TYPE_INT,      0}, \
+  {"iab-allow-nas-pdu-session",    CONFIG_HLP_IAB_ALLOW_NAS_PDU, PARAMFLAG_BOOL, .iptr=&nrUE_params.iab_allow_nas_pdu_session, .defintval=0,   TYPE_INT,      0}, \
 }
 // clang-format on
 
@@ -143,6 +149,9 @@ typedef struct {
   int ue_fd_sync_timeout_ms;  // sync search timeout of the UE Low-PHY
   uint32_t sync_ref;
   int ue_start_spacing_ms;
+  int iab_mt_mode;
+  int miab_mt_mode;
+  int iab_allow_nas_pdu_session;
 } nrUE_params_t;
 extern uint64_t get_nrUE_optmask(void);
 extern uint64_t set_nrUE_optmask(uint64_t bitmask);

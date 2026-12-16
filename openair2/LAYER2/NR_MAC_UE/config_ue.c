@@ -10,6 +10,8 @@
 
 #include "mac_defs.h"
 #include "NR_MAC-CellGroupConfig.h"
+#include "NR_BH-RLC-ChannelConfig-r16.h"
+#include "NR_BH-LogicalChannelIdentity-r16.h"
 #include "LAYER2/NR_MAC_UE/mac_proto.h"
 #include "LAYER2/NR_MAC_COMMON/nr_mac_common.h"
 #include "common/utils/nr/nr_common.h"
@@ -3166,6 +3168,92 @@ static void handle_mac_uecap_info(NR_UE_MAC_INST_t *mac, NR_UE_NR_Capability_t *
   }
 }
 
+static uint16_t mac_extract_bh_rlc_ch_id(const BIT_STRING_t *bs)
+{
+  if (!bs || !bs->buf || bs->size < 2)
+    return 0;
+  return (uint16_t)((((uint16_t)bs->buf[0]) << 8) | bs->buf[1]);
+}
+
+static void configure_iab_bh_channels(NR_UE_MAC_INST_t *mac, const NR_CellGroupConfig_t *cell_group_config)
+{
+  if (!mac || !cell_group_config || !cell_group_config->ext2)
+    return;
+
+  if (cell_group_config->ext2->bh_RLC_ChannelToReleaseList_r16) {
+    for (int i = 0; i < cell_group_config->ext2->bh_RLC_ChannelToReleaseList_r16->list.count; i++) {
+      uint16_t ch_id = mac_extract_bh_rlc_ch_id(&cell_group_config->ext2->bh_RLC_ChannelToReleaseList_r16->list.array[i][0]);
+      for (int idx = 0; idx < NR_MAX_BH_RLC_CH; idx++) {
+        if (mac->scheduling_info.bh_lc_table[idx].active && mac->scheduling_info.bh_lc_table[idx].bh_rlc_ch_id == ch_id) {
+          logical_chan_id_t lcid = mac->scheduling_info.bh_lc_table[idx].lcid;
+          (void)nr_mac_release_bh_lc(mac, lcid);
+          LOG_I(NR_MAC, "[UE %d] Released IAB BH-RLC channel ch_id=%u lcid=%u\n", mac->ue_id, ch_id, lcid);
+          break;
+        }
+      }
+    }
+  }
+
+  if (cell_group_config->ext2->bh_RLC_ChannelToAddModList_r16) {
+    for (int i = 0; i < cell_group_config->ext2->bh_RLC_ChannelToAddModList_r16->list.count; i++) {
+      const NR_BH_RLC_ChannelConfig_r16_t *bh_ch = cell_group_config->ext2->bh_RLC_ChannelToAddModList_r16->list.array[i];
+      if (!bh_ch)
+        continue;
+
+      uint16_t ch_id = mac_extract_bh_rlc_ch_id(&bh_ch->bh_RLC_ChannelID_r16);
+      logical_chan_id_t lc_identity = (logical_chan_id_t)(NR_BH_ELCID_BASE + i);
+      if (bh_ch->bh_LogicalChannelIdentity_r16) {
+        if (bh_ch->bh_LogicalChannelIdentity_r16->present
+            == NR_BH_LogicalChannelIdentity_r16_PR_bh_LogicalChannelIdentityExt_r16) {
+          lc_identity = (logical_chan_id_t)bh_ch->bh_LogicalChannelIdentity_r16->choice.bh_LogicalChannelIdentityExt_r16;
+        } else if (bh_ch->bh_LogicalChannelIdentity_r16->present
+                   == NR_BH_LogicalChannelIdentity_r16_PR_bh_LogicalChannelIdentity_r16) {
+          lc_identity = (logical_chan_id_t)bh_ch->bh_LogicalChannelIdentity_r16->choice.bh_LogicalChannelIdentity_r16;
+        }
+      }
+
+      if (!nr_mac_is_bh_elcid(lc_identity)) {
+        LOG_W(NR_MAC, "[UE %d] BH-RLC channel ch_id=%u lcid=%u not in BH eLCID range\n", mac->ue_id, ch_id, lc_identity);
+        continue;
+      }
+
+      NR_LogicalChannelConfig_t *mac_lc_config = bh_ch->mac_LogicalChannelConfig_r16;
+      long prio = (mac_lc_config && mac_lc_config->ul_SpecificParameters) ? mac_lc_config->ul_SpecificParameters->priority : 1;
+      uint32_t pbr = (mac_lc_config && mac_lc_config->ul_SpecificParameters)
+                         ? nr_get_pbr(mac_lc_config->ul_SpecificParameters->prioritisedBitRate)
+                         : UINT_MAX;
+      uint32_t bsz = (mac_lc_config && mac_lc_config->ul_SpecificParameters)
+                         ? get_lc_bucket_size(mac_lc_config->ul_SpecificParameters->prioritisedBitRate,
+                                              mac_lc_config->ul_SpecificParameters->bucketSizeDuration)
+                         : UINT_MAX;
+      int sr_id = (mac_lc_config && mac_lc_config->ul_SpecificParameters && mac_lc_config->ul_SpecificParameters->schedulingRequestID)
+                      ? (int)*mac_lc_config->ul_SpecificParameters->schedulingRequestID
+                      : -1;
+      uint8_t lcg = 0;
+      if (mac_lc_config && mac_lc_config->ul_SpecificParameters) {
+        if (mac_lc_config->ul_SpecificParameters->ext2
+            && mac_lc_config->ul_SpecificParameters->ext2->logicalChannelGroupIAB_Ext_r17)
+          lcg = (uint8_t)*mac_lc_config->ul_SpecificParameters->ext2->logicalChannelGroupIAB_Ext_r17;
+        else if (mac_lc_config->ul_SpecificParameters->logicalChannelGroup)
+          lcg = (uint8_t)*mac_lc_config->ul_SpecificParameters->logicalChannelGroup;
+      }
+
+      int rc = nr_mac_register_bh_lc(mac, lc_identity, ch_id, lcg, prio, pbr, bsz, sr_id);
+      if (rc == 0) {
+        LOG_I(NR_MAC,
+              "[UE %d] Registered IAB BH-LC lcid=%u ch_id=%u lcg=%u prio=%ld\n",
+              mac->ue_id,
+              lc_identity,
+              ch_id,
+              lcg,
+              prio);
+      } else {
+        LOG_E(NR_MAC, "[UE %d] Failed to register IAB BH-LC lcid=%u ch_id=%u\n", mac->ue_id, lc_identity, ch_id);
+      }
+    }
+  }
+}
+
 void nr_rrc_mac_config_req_cg(module_id_t module_id,
                               int cc_idP,
                               int hfn,
@@ -3207,6 +3295,7 @@ void nr_rrc_mac_config_req_cg(module_id_t module_id,
   }
 
   configure_logicalChannelBearer(mac, cell_group_config->rlc_BearerToAddModList, cell_group_config->rlc_BearerToReleaseList);
+  configure_iab_bh_channels(mac, cell_group_config);
 
   if (ue_Capability) {
     mac->uecap_fs_ids = get_feature_set_ids(ue_Capability,

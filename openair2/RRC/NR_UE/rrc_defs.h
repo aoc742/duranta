@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <netinet/in.h>
 
 #include "common/platform_types.h"
 #include "commonDef.h"
@@ -42,6 +43,8 @@
 #include "common/utils/nr/nr_common.h"
 #include "notified_fifo.h"
 #include "RRC/NR_UE/nr_mac_rrc_types.h"
+#include "LAYER2/nr_bap/nr_bap_entity.h"
+#include "LAYER2/nr_bap/nr_bap_tun.h"
 
 #define NB_CNX_UE 2//MAX_MANAGED_RG_PER_MOBILE
 #define NR_MAX_MEAS_OBJ 64
@@ -56,6 +59,49 @@ typedef enum {
 } nsa_message_t;
 
 #define MAX_UE_NR_CAPABILITY_SIZE 2048
+#define NR_RRC_MAX_BH_RLC_CH 64
+#define NR_RRC_MAX_IAB_RESOURCE_CFGS 32
+
+typedef struct nr_iab_bh_ch_map_s {
+  bool active;
+  uint16_t bh_rlc_ch_id;
+  logical_chan_id_t bh_lcid;
+  uint16_t peer_bap_addr;
+} nr_iab_bh_ch_map_t;
+
+typedef struct nr_iab_resource_cfg_entry_s {
+  bool active;
+  uint16_t resource_cfg_id;
+  long periodicity_slot_list;
+  bool has_periodicity;
+  long scs;
+  bool has_scs;
+  size_t num_slots;
+  long *slots;
+} nr_iab_resource_cfg_entry_t;
+
+typedef struct nr_iab_ip_addr_entry_s {
+  bool active;
+  long index;
+  char ip_str[INET6_ADDRSTRLEN];
+  uint8_t prefix_len;
+} nr_iab_ip_addr_entry_t;
+
+typedef struct nr_iab_mt_ctx_s {
+  nr_bap_entity_t bap_entity;
+  nr_bap_tun_t bap_tun;
+  nr_bap_entity_callbacks_t bap_cbs;
+  bool bap_initialized;
+  bool bap_tun_initialized;
+  bool bap_address_configured;
+  bool ip_request_sent;
+  uint16_t local_bap_address;
+  uint16_t peer_bap_address;
+  uint16_t default_ul_bh_rlc_ch;
+  nr_iab_bh_ch_map_t bh_ch_map[NR_RRC_MAX_BH_RLC_CH];
+  nr_iab_resource_cfg_entry_t iab_resources[NR_RRC_MAX_IAB_RESOURCE_CFGS];
+  nr_iab_ip_addr_entry_t ip_addrs[NR_BAP_TUN_MAX_ADDRS];
+} nr_iab_mt_ctx_t;
 typedef struct OAI_NR_UECapability_s {
   uint8_t sdu[MAX_UE_NR_CAPABILITY_SIZE];
   uint16_t sdu_size;
@@ -282,6 +328,11 @@ typedef struct NR_UE_RRC_INST_s {
     NR_SIB1_t *sib1;
     bool meas_config;
   } ho_source;
+  /* 3GPP Rel-16/17/18 IAB-MT / mIAB-MT state */
+  bool is_iab_mt;
+  bool is_miab_mt;
+  bool iab_allow_nas_pdu_session;
+  nr_iab_mt_ctx_t iab_ctx;
 } NR_UE_RRC_INST_t;
 
 #define RRCLOG_D(f, ...) LOG_D(NR_RRC, "[UE %ld] RNTI 0x%04x " f, rrc->ue_id, rrc->rnti __VA_OPT__(, ) __VA_ARGS__)
