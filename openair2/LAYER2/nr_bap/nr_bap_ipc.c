@@ -179,6 +179,20 @@ static void dispatch_ctrl_msg(nr_bap_ipc_server_t *srv, const uint8_t *buf, size
         srv->cbs.on_bh_rlf_event(srv->cbs.ctx, &evt);
       }
       break;
+    case IAB_IPC_MSG_PARENT_ROUTE_CFG:
+      if (hdr.payload_len == sizeof(iab_ipc_parent_route_cfg_t) && srv->cbs.on_parent_route_cfg != NULL) {
+        iab_ipc_parent_route_cfg_t cfg;
+        memcpy(&cfg, payload, sizeof(cfg));
+        srv->cbs.on_parent_route_cfg(srv->cbs.ctx, &cfg);
+      }
+      break;
+    case IAB_IPC_MSG_BAP_ROUTE_CFG:
+      if (hdr.payload_len == sizeof(iab_ipc_bap_route_cfg_t) && srv->cbs.on_bap_route_cfg != NULL) {
+        iab_ipc_bap_route_cfg_t cfg;
+        memcpy(&cfg, payload, sizeof(cfg));
+        srv->cbs.on_bap_route_cfg(srv->cbs.ctx, &cfg);
+      }
+      break;
     default:
       break;
   }
@@ -334,12 +348,59 @@ static void *ipc_rx_thread_main(void *arg)
         memcpy(local_pdu, slot->data, pdu_len);
       }
 
-      atomic_store_explicit(&ring->read_idx, r + 1u, memory_order_release);
-
+      bool stopping = false;
       if (valid_len && srv->cbs.on_du_to_mt_pdu != NULL) {
-        (void)srv->cbs.on_du_to_mt_pdu(
-            srv->cbs.ctx, prior_hop, next_hop, ingress_ch, egress_ch, flags, local_pdu, pdu_len);
+        int cb_rc = 0;
+        for (int attempt = 0; attempt <= 250; ++attempt) {
+          cb_rc = srv->cbs.on_du_to_mt_pdu(
+              srv->cbs.ctx, prior_hop, next_hop, ingress_ch, egress_ch, flags, local_pdu, pdu_len);
+          if (cb_rc != -EAGAIN || attempt == 250) {
+            break;
+          }
+          if (atomic_load_explicit(&srv->running, memory_order_acquire) == 0) {
+            stopping = true;
+            break;
+          }
+          struct pollfd stop_pfd = {
+              .fd = srv->rx_stop_efd,
+              .events = POLLIN,
+              .revents = 0,
+          };
+          const int prc = poll(&stop_pfd, 1, 2);
+          if (prc > 0 && (stop_pfd.revents & POLLIN) != 0) {
+            uint64_t val = 0;
+            const ssize_t rr = read(srv->rx_stop_efd, &val, sizeof(val));
+            (void)rr;
+            stopping = true;
+            break;
+          }
+          if (prc < 0 && errno != EINTR) {
+            stopping = true;
+            break;
+          }
+          if (atomic_load_explicit(&srv->running, memory_order_acquire) == 0) {
+            stopping = true;
+            break;
+          }
+        }
+        if (!stopping && cb_rc == -EAGAIN && g_log != NULL) {
+          LOG_W(BAP,
+                "du_to_mt backpressure retries exhausted (len=%u next_hop=0x%03x egress_ch=%u), dropping PDU\n",
+                pdu_len,
+                next_hop,
+                egress_ch);
+        }
       }
+
+      if (stopping) {
+        break;
+      }
+
+      atomic_store_explicit(&ring->read_idx, r + 1u, memory_order_release);
+    }
+
+    if (atomic_load_explicit(&srv->running, memory_order_acquire) == 0) {
+      break;
     }
 
     /* Double-check write_idx after draining eventfd to prevent missed wakeups */
@@ -347,9 +408,6 @@ static void *ipc_rx_thread_main(void *arg)
     const uint64_t w_chk = atomic_load_explicit(&ring->write_idx, memory_order_acquire);
     if (r_chk != w_chk) {
       continue;
-    }
-    if (atomic_load_explicit(&srv->running, memory_order_acquire) == 0) {
-      break;
     }
 
     struct pollfd pfds[2];
@@ -625,6 +683,11 @@ int nr_bap_ipc_publish_mt_ready(nr_bap_ipc_server_t *srv, const iab_ipc_mt_ready
   }
   pthread_mutex_unlock(&srv->ctrl_mtx);
   return rc;
+}
+
+int nr_bap_ipc_publish_mt_update(nr_bap_ipc_server_t *srv, const iab_ipc_mt_ready_t *update)
+{
+  return nr_bap_ipc_publish_mt_ready(srv, update);
 }
 
 int nr_bap_ipc_send_bh_rlf(nr_bap_ipc_server_t *srv, const iab_ipc_bh_rlf_event_t *evt)

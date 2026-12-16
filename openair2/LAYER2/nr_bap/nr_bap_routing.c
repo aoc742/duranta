@@ -166,16 +166,21 @@ bool nr_bap_routing_has_any_up_link(const nr_bap_routing_table_t *tbl)
   return false;
 }
 
-bool nr_bap_routing_has_any_up_route_excluding(const nr_bap_routing_table_t *tbl,
-                                               const uint16_t *excluded,
-                                               size_t num_excluded)
+bool nr_bap_routing_has_any_up_route_for_dst_excluding(const nr_bap_routing_table_t *tbl,
+                                                       uint16_t required_dst_addr,
+                                                       const uint16_t *excluded,
+                                                       size_t num_excluded)
 {
   if (tbl == NULL) {
     return false;
   }
+  const bool filter_dst = nr_bap_is_valid_address(required_dst_addr);
   for (size_t i = 0; i < tbl->num_routes; ++i) {
     const nr_bap_routing_entry_t *r = &tbl->routes[i];
     if (!r->valid) {
+      continue;
+    }
+    if (filter_dst && r->routing_id.bap_address != required_dst_addr) {
       continue;
     }
     bool is_excluded = false;
@@ -190,6 +195,13 @@ bool nr_bap_routing_has_any_up_route_excluding(const nr_bap_routing_table_t *tbl
     }
   }
   return false;
+}
+
+bool nr_bap_routing_has_any_up_route_excluding(const nr_bap_routing_table_t *tbl,
+                                               const uint16_t *excluded,
+                                               size_t num_excluded)
+{
+  return nr_bap_routing_has_any_up_route_for_dst_excluding(tbl, NR_BAP_INVALID_ADDRESS, excluded, num_excluded);
 }
 
 bool nr_bap_routing_has_route_for_id(const nr_bap_routing_table_t *tbl, const nr_bap_routing_id_t *id)

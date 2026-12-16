@@ -59,6 +59,10 @@ bool nr_bap_routing_has_any_up_link(const nr_bap_routing_table_t *tbl);
 bool nr_bap_routing_has_any_up_route_excluding(const nr_bap_routing_table_t *tbl,
                                                const uint16_t *excluded,
                                                size_t num_excluded);
+bool nr_bap_routing_has_any_up_route_for_dst_excluding(const nr_bap_routing_table_t *tbl,
+                                                       uint16_t required_dst_addr,
+                                                       const uint16_t *excluded,
+                                                       size_t num_excluded);
 bool nr_bap_routing_has_route_for_id(const nr_bap_routing_table_t *tbl, const nr_bap_routing_id_t *id);
 
 void nr_bap_routing_resolve_rx(const nr_bap_routing_table_t *tbl,

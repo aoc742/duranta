@@ -46,6 +46,51 @@ static bool is_child_peer_locked(const nr_bap_entity_t *ent, uint16_t addr)
   return false;
 }
 
+static bool is_downstream_peer_locked(const nr_bap_entity_t *ent, uint16_t addr)
+{
+  for (size_t i = 0; i < ent->num_downstream_peers; ++i) {
+    if (ent->downstream_peers[i] == addr) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void add_downstream_peer_locked(nr_bap_entity_t *ent, uint16_t addr)
+{
+  if (!nr_bap_is_valid_address(addr) || is_downstream_peer_locked(ent, addr)) {
+    return;
+  }
+  if (ent->num_downstream_peers < NR_BAP_MAX_CHILD_PEERS) {
+    ent->downstream_peers[ent->num_downstream_peers++] = addr;
+  }
+}
+
+static void prune_downstream_peers_locked(nr_bap_entity_t *ent)
+{
+  size_t write_idx = 0;
+  for (size_t i = 0; i < ent->num_downstream_peers; ++i) {
+    const uint16_t nh = ent->downstream_peers[i];
+    bool still_present = false;
+    for (size_t r = 0; r < ent->routing.num_routes; ++r) {
+      const nr_bap_routing_entry_t *entry = &ent->routing.routes[r];
+      if (!entry->valid || entry->next_hop != nh) {
+        continue;
+      }
+      if (ent->cfg.has_default_ul && nr_bap_is_valid_address(ent->cfg.default_ul_routing_id.bap_address)
+          && entry->routing_id.bap_address == ent->cfg.default_ul_routing_id.bap_address) {
+        continue;
+      }
+      still_present = true;
+      break;
+    }
+    if (still_present) {
+      ent->downstream_peers[write_idx++] = nh;
+    }
+  }
+  ent->num_downstream_peers = write_idx;
+}
+
 static bool has_explicit_transit_mapping_locked(const nr_bap_transit_map_table_t *tbl,
                                                 bool has_prior_hop,
                                                 uint16_t prior_hop,
@@ -70,7 +115,7 @@ static bool has_explicit_transit_mapping_locked(const nr_bap_transit_map_table_t
 
 static bool has_alternate_up_parent_path_locked(const nr_bap_entity_t *ent, uint16_t failed_peer)
 {
-  uint16_t excluded[NR_BAP_MAX_CHILD_PEERS + 1];
+  uint16_t excluded[(NR_BAP_MAX_CHILD_PEERS * 2u) + 1u];
   size_t num_excluded = 0;
   if (nr_bap_is_valid_address(failed_peer)) {
     excluded[num_excluded++] = failed_peer;
@@ -78,13 +123,35 @@ static bool has_alternate_up_parent_path_locked(const nr_bap_entity_t *ent, uint
   for (size_t i = 0; i < ent->num_child_peers; ++i) {
     excluded[num_excluded++] = ent->child_peers[i];
   }
-  if (nr_bap_routing_has_any_up_route_excluding(&ent->routing, excluded, num_excluded)) {
+  for (size_t i = 0; i < ent->num_downstream_peers; ++i) {
+    excluded[num_excluded++] = ent->downstream_peers[i];
+  }
+  uint16_t required_dst = NR_BAP_INVALID_ADDRESS;
+  if (ent->cfg.role == NR_BAP_ROLE_IAB_MT && ent->cfg.has_default_ul
+      && nr_bap_is_valid_address(ent->cfg.default_ul_routing_id.bap_address)) {
+    required_dst = ent->cfg.default_ul_routing_id.bap_address;
+  }
+  if (nr_bap_routing_has_any_up_route_for_dst_excluding(&ent->routing, required_dst, excluded, num_excluded)) {
     return true;
   }
   if (ent->cfg.has_default_ul && nr_bap_is_valid_address(ent->cfg.default_ul_next_hop)
       && ent->cfg.default_ul_next_hop != failed_peer && !is_child_peer_locked(ent, ent->cfg.default_ul_next_hop)
+      && !is_downstream_peer_locked(ent, ent->cfg.default_ul_next_hop)
       && nr_bap_routing_is_link_up(&ent->routing, ent->cfg.default_ul_next_hop)) {
     return true;
+  }
+  return false;
+}
+
+static bool has_route_with_next_hop_locked(const nr_bap_routing_table_t *tbl, uint16_t next_hop)
+{
+  if (tbl == NULL || !nr_bap_is_valid_address(next_hop)) {
+    return false;
+  }
+  for (size_t i = 0; i < tbl->num_routes; ++i) {
+    if (tbl->routes[i].valid && tbl->routes[i].next_hop == next_hop) {
+      return true;
+    }
   }
   return false;
 }
@@ -270,6 +337,20 @@ int nr_bap_entity_add_route(nr_bap_entity_t *ent, const nr_bap_routing_id_t *id,
   return rc;
 }
 
+int nr_bap_entity_add_downstream_route(nr_bap_entity_t *ent, const nr_bap_routing_id_t *id, uint16_t next_hop)
+{
+  if (ent == NULL) {
+    return -EINVAL;
+  }
+  pthread_mutex_lock(&ent->lock);
+  const int rc = nr_bap_routing_add_or_update(&ent->routing, id, next_hop);
+  if (rc == 0) {
+    add_downstream_peer_locked(ent, next_hop);
+  }
+  pthread_mutex_unlock(&ent->lock);
+  return rc;
+}
+
 int nr_bap_entity_remove_route(nr_bap_entity_t *ent, const nr_bap_routing_id_t *id)
 {
   if (ent == NULL) {
@@ -277,6 +358,9 @@ int nr_bap_entity_remove_route(nr_bap_entity_t *ent, const nr_bap_routing_id_t *
   }
   pthread_mutex_lock(&ent->lock);
   const int rc = nr_bap_routing_remove(&ent->routing, id);
+  if (rc == 0) {
+    prune_downstream_peers_locked(ent);
+  }
   pthread_mutex_unlock(&ent->lock);
   return rc;
 }
@@ -631,12 +715,27 @@ int nr_bap_entity_handle_rx_pdu(nr_bap_entity_t *ent,
                                                         prior_hop,
                                                         ingress_ch,
                                                         act.next_hop)))) {
+      if (act.header_rewritten && act.rerouted) {
+        if (pdu_len > NR_BAP_MAX_PDU_BUF) {
+          pthread_mutex_unlock(&ent->lock);
+          return -EMSGSIZE;
+        }
+        memcpy(fwd_buf, pdu, pdu_len);
+        if (nr_bap_rewrite_data_hdr(fwd_buf, pdu_len, &act.effective_routing_id) != 0) {
+          pthread_mutex_unlock(&ent->lock);
+          return -EINVAL;
+        }
+        fwd_ptr = fwd_buf;
+      }
+      if (act.rerouted) {
+        ent->stats.rerouted_pdus++;
+      }
       int (*transit_cb)(void *, uint16_t, uint16_t, uint16_t, uint16_t, const uint8_t *, size_t) =
           ent->cbs.tx_du_transit_cb;
       ent->stats.forwarded_pdus++;
       cb_ctx = ent->cbs.ctx;
       pthread_mutex_unlock(&ent->lock);
-      return transit_cb(cb_ctx, prior_hop, ingress_ch, act.next_hop, 0, pdu, pdu_len);
+      return transit_cb(cb_ctx, prior_hop, ingress_ch, act.next_hop, 0, fwd_ptr, pdu_len);
     }
 
     if (nr_bap_transit_map_lookup(&ent->transit_map,
@@ -723,33 +822,43 @@ int nr_bap_entity_handle_rx_pdu(nr_bap_entity_t *ent,
   }
   tx_cb = ent->cbs.tx_rlc_cb;
   cb_ctx = ent->cbs.ctx;
-  ctrl_ch = ent->cfg.bap_ctrl_pdu_ch;
+  ctrl_ch = (ent->cfg.bap_ctrl_pdu_ch != 0u) ? ent->cfg.bap_ctrl_pdu_ch : ent->cfg.default_ul_bh_rlc_ch;
+
+  const bool pre_proc32_fallback =
+      (ent->cfg.role == NR_BAP_ROLE_IAB_MT && ent->cfg.has_default_ul
+       && nr_bap_is_valid_address(ent->cfg.default_ul_next_hop)
+       && nr_bap_is_valid_address(prior_hop) && prior_hop != ent->cfg.default_ul_next_hop
+       && !is_child_peer_locked(ent, prior_hop)
+       && (ent->cfg.default_ul_bh_rlc_ch == 0u || ingress_ch == ent->cfg.default_ul_bh_rlc_ch)
+       && !has_route_with_next_hop_locked(&ent->routing, prior_hop)
+       && !has_alternate_up_parent_path_locked(ent, ent->cfg.default_ul_next_hop));
+  const uint16_t ctrl_peer = pre_proc32_fallback ? ent->cfg.default_ul_next_hop : prior_hop;
 
   switch (ctrl.type) {
     case NR_BAP_CTRL_FC_PER_BH_RLC_CH:
-      if (!nr_bap_is_valid_address(prior_hop)) {
+      if (!nr_bap_is_valid_address(ctrl_peer)) {
         pthread_mutex_unlock(&ent->lock);
         return 0;
       }
       for (size_t i = 0; i < ctrl.num_entries; ++i) {
-        set_peer_ch_fc(ent, prior_hop, ctrl.ch_entries[i].ch_id, ctrl.ch_entries[i].avail_buf_size_kb);
+        set_peer_ch_fc(ent, ctrl_peer, ctrl.ch_entries[i].ch_id, ctrl.ch_entries[i].avail_buf_size_kb);
       }
       break;
     case NR_BAP_CTRL_FC_PER_ROUTING_ID:
-      if (!nr_bap_is_valid_address(prior_hop)) {
+      if (!nr_bap_is_valid_address(ctrl_peer)) {
         pthread_mutex_unlock(&ent->lock);
         return 0;
       }
       for (size_t i = 0; i < ctrl.num_entries; ++i) {
-        set_peer_route_fc(ent, prior_hop, &ctrl.route_entries[i].routing_id, ctrl.route_entries[i].avail_buf_size_kb);
+        set_peer_route_fc(ent, ctrl_peer, &ctrl.route_entries[i].routing_id, ctrl.route_entries[i].avail_buf_size_kb);
       }
       break;
     case NR_BAP_CTRL_FC_POLLING: {
-      if (!nr_bap_is_valid_address(prior_hop)) {
+      if (!nr_bap_is_valid_address(ctrl_peer)) {
         pthread_mutex_unlock(&ent->lock);
         return 0;
       }
-      nr_bap_peer_state_t *ps = get_or_create_peer_state(ent, prior_hop);
+      nr_bap_peer_state_t *ps = get_or_create_peer_state(ent, ctrl_peer);
       const bool prohibit_active =
           (ps != NULL && ps->has_last_fc_tx && ent->cfg.fc_poll_prohibit_ms > 0
            && (ent->now_ms - ps->last_fc_tx_ms) < (uint64_t)ent->cfg.fc_poll_prohibit_ms);
@@ -764,17 +873,17 @@ int nr_bap_entity_handle_rx_pdu(nr_bap_entity_t *ent,
       break;
     }
     case NR_BAP_CTRL_BH_RLF_INDICATION: {
-      if (!nr_bap_is_valid_address(prior_hop)) {
+      if (!nr_bap_is_valid_address(ctrl_peer)) {
         pthread_mutex_unlock(&ent->lock);
         return 0;
       }
-      nr_bap_peer_state_t *ps = get_or_create_peer_state(ent, prior_hop);
+      nr_bap_peer_state_t *ps = get_or_create_peer_state(ent, ctrl_peer);
       if (ps != NULL) {
         ps->state = NR_BAP_BH_RLF_DETECTED;
       }
-      nr_bap_routing_set_link_state(&ent->routing, prior_hop, false);
+      nr_bap_routing_set_link_state(&ent->routing, ctrl_peer, false);
       if ((ent->cfg.role == NR_BAP_ROLE_IAB_DU || ent->cfg.role == NR_BAP_ROLE_DONOR_DU)
-          && !has_alternate_up_parent_path_locked(ent, prior_hop) && ent->num_child_peers > 0) {
+          && !has_alternate_up_parent_path_locked(ent, ctrl_peer) && ent->num_child_peers > 0) {
         prop_byte = (uint8_t)(NR_BAP_CTRL_BH_RLF_INDICATION << 3);
         send_prop = true;
         num_prop_children = ent->num_child_peers;
@@ -785,18 +894,18 @@ int nr_bap_entity_handle_rx_pdu(nr_bap_entity_t *ent,
       break;
     }
     case NR_BAP_CTRL_BH_RLF_RECOVERY_INDICATION: {
-      if (!nr_bap_is_valid_address(prior_hop)) {
+      if (!nr_bap_is_valid_address(ctrl_peer)) {
         pthread_mutex_unlock(&ent->lock);
         return 0;
       }
-      nr_bap_peer_state_t *ps = get_or_create_peer_state(ent, prior_hop);
+      nr_bap_peer_state_t *ps = get_or_create_peer_state(ent, ctrl_peer);
       if (ps != NULL) {
         if (ps->state == NR_BAP_BH_RLF_DETECTED) {
           ps->state = NR_BAP_BH_RLF_RECOVERING;
         }
         ps->state = NR_BAP_BH_RLF_NORMAL;
       }
-      nr_bap_routing_set_link_state(&ent->routing, prior_hop, true);
+      nr_bap_routing_set_link_state(&ent->routing, ctrl_peer, true);
       if (ent->propagated_rlf_to_children && ent->num_child_peers > 0) {
         prop_byte = (uint8_t)(NR_BAP_CTRL_BH_RLF_RECOVERY_INDICATION << 3);
         send_prop = true;
@@ -815,27 +924,27 @@ int nr_bap_entity_handle_rx_pdu(nr_bap_entity_t *ent,
   switch (ctrl.type) {
     case NR_BAP_CTRL_FC_PER_BH_RLC_CH:
       if (ctrl_cbs.on_fc_per_ch != NULL) {
-        ctrl_cbs.on_fc_per_ch(cb_ctx, prior_hop, ctrl.ch_entries, ctrl.num_entries);
+        ctrl_cbs.on_fc_per_ch(cb_ctx, ctrl_peer, ctrl.ch_entries, ctrl.num_entries);
       }
       break;
     case NR_BAP_CTRL_FC_PER_ROUTING_ID:
       if (ctrl_cbs.on_fc_per_route != NULL) {
-        ctrl_cbs.on_fc_per_route(cb_ctx, prior_hop, ctrl.route_entries, ctrl.num_entries);
+        ctrl_cbs.on_fc_per_route(cb_ctx, ctrl_peer, ctrl.route_entries, ctrl.num_entries);
       }
       break;
     case NR_BAP_CTRL_FC_POLLING:
       if (ctrl_cbs.on_fc_polling != NULL) {
-        ctrl_cbs.on_fc_polling(cb_ctx, prior_hop);
+        ctrl_cbs.on_fc_polling(cb_ctx, ctrl_peer);
       }
       break;
     case NR_BAP_CTRL_BH_RLF_INDICATION:
       if (ctrl_cbs.on_bh_rlf_ind != NULL) {
-        ctrl_cbs.on_bh_rlf_ind(cb_ctx, prior_hop);
+        ctrl_cbs.on_bh_rlf_ind(cb_ctx, ctrl_peer);
       }
       break;
     case NR_BAP_CTRL_BH_RLF_RECOVERY_INDICATION:
       if (ctrl_cbs.on_bh_rlf_recovery != NULL) {
-        ctrl_cbs.on_bh_rlf_recovery(cb_ctx, prior_hop);
+        ctrl_cbs.on_bh_rlf_recovery(cb_ctx, ctrl_peer);
       }
       break;
     default:
@@ -844,7 +953,7 @@ int nr_bap_entity_handle_rx_pdu(nr_bap_entity_t *ent,
 
   if (tx_cb != NULL) {
     for (size_t i = 0; i < num_replies; ++i) {
-      tx_cb(cb_ctx, prior_hop, ctrl_ch, reply_pdus[i].buf, reply_pdus[i].len);
+      tx_cb(cb_ctx, ctrl_peer, ctrl_ch, reply_pdus[i].buf, reply_pdus[i].len);
     }
     if (send_prop) {
       for (size_t i = 0; i < num_prop_children; ++i) {
@@ -922,7 +1031,7 @@ int nr_bap_entity_send_fc_polling(nr_bap_entity_t *ent, uint16_t peer)
   pthread_mutex_lock(&ent->lock);
   tx_cb = ent->cbs.tx_rlc_cb;
   cb_ctx = ent->cbs.ctx;
-  ctrl_ch = ent->cfg.bap_ctrl_pdu_ch;
+  ctrl_ch = (ent->cfg.bap_ctrl_pdu_ch != 0u) ? ent->cfg.bap_ctrl_pdu_ch : ent->cfg.default_ul_bh_rlc_ch;
   ent->stats.tx_ctrl_pdus++;
   pthread_mutex_unlock(&ent->lock);
 
@@ -963,7 +1072,7 @@ int nr_bap_entity_trigger_bh_rlf(nr_bap_entity_t *ent, uint16_t peer)
   tx_cb = ent->cbs.tx_rlc_cb;
   local_rlf_cb = ent->cbs.on_local_bh_rlf;
   cb_ctx = ent->cbs.ctx;
-  ctrl_ch = ent->cfg.bap_ctrl_pdu_ch;
+  ctrl_ch = (ent->cfg.bap_ctrl_pdu_ch != 0u) ? ent->cfg.bap_ctrl_pdu_ch : ent->cfg.default_ul_bh_rlc_ch;
   ent->stats.tx_ctrl_pdus += num_children;
   pthread_mutex_unlock(&ent->lock);
 
@@ -1012,7 +1121,7 @@ int nr_bap_entity_trigger_bh_rlf_recovery(nr_bap_entity_t *ent, uint16_t peer)
   }
   tx_cb = ent->cbs.tx_rlc_cb;
   cb_ctx = ent->cbs.ctx;
-  ctrl_ch = ent->cfg.bap_ctrl_pdu_ch;
+  ctrl_ch = (ent->cfg.bap_ctrl_pdu_ch != 0u) ? ent->cfg.bap_ctrl_pdu_ch : ent->cfg.default_ul_bh_rlc_ch;
   ent->stats.tx_ctrl_pdus += num_children;
   pthread_mutex_unlock(&ent->lock);
 
@@ -1027,6 +1136,17 @@ int nr_bap_entity_trigger_bh_rlf_recovery(nr_bap_entity_t *ent, uint16_t peer)
     }
   }
   return 0;
+}
+
+bool nr_bap_entity_has_alternate_up_path(nr_bap_entity_t *ent, uint16_t failed_peer)
+{
+  if (ent == NULL || !ent->lock_initialized) {
+    return false;
+  }
+  pthread_mutex_lock(&ent->lock);
+  const bool has_alt = has_alternate_up_parent_path_locked(ent, failed_peer);
+  pthread_mutex_unlock(&ent->lock);
+  return has_alt;
 }
 
 nr_bap_bh_rlf_state_t nr_bap_entity_get_bh_rlf_state(nr_bap_entity_t *ent, uint16_t peer)
@@ -1063,6 +1183,10 @@ void nr_bap_entity_on_timer_tick_ms(nr_bap_entity_t *ent, uint64_t now_ms)
       for (size_t i = 0; i < ent->num_child_peers; ++i) {
         (void)get_or_create_peer_state(ent, ent->child_peers[i]);
       }
+      if (ent->cfg.role == NR_BAP_ROLE_IAB_MT && ent->cfg.has_default_ul
+          && nr_bap_is_valid_address(ent->cfg.default_ul_next_hop)) {
+        (void)get_or_create_peer_state(ent, ent->cfg.default_ul_next_hop);
+      }
       for (size_t i = 0; i < ent->num_peers; ++i) {
         nr_bap_peer_state_t *ps = &ent->peers[i];
         if (!ps->valid || !nr_bap_routing_is_link_up(&ent->routing, ps->peer)) {
@@ -1079,7 +1203,7 @@ void nr_bap_entity_on_timer_tick_ms(nr_bap_entity_t *ent, uint64_t now_ms)
   }
   tx_cb = ent->cbs.tx_rlc_cb;
   cb_ctx = ent->cbs.ctx;
-  ctrl_ch = ent->cfg.bap_ctrl_pdu_ch;
+  ctrl_ch = (ent->cfg.bap_ctrl_pdu_ch != 0u) ? ent->cfg.bap_ctrl_pdu_ch : ent->cfg.default_ul_bh_rlc_ch;
   pthread_mutex_unlock(&ent->lock);
 
   if (tx_cb != NULL) {

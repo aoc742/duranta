@@ -1533,10 +1533,61 @@ int nr_rlc_bh_data_req(int ue_id, uint16_t bh_rlc_ch_id, const uint8_t *buf, siz
 
 uint32_t nr_rlc_bh_get_avail_buf_kb(int ue_id, uint16_t bh_rlc_ch_id)
 {
+  if (!nr_rlc_ue_manager)
+    return 0;
   nr_rlc_manager_lock(nr_rlc_ue_manager);
   nr_rlc_ue_t *ue = nr_rlc_manager_get_ue(nr_rlc_ue_manager, ue_id);
   nr_rlc_bh_channel_t *ch = find_bh_ch_by_ch_id(ue, bh_rlc_ch_id);
   uint32_t avail_kb = compute_bh_avail_buf_kb(ch);
   nr_rlc_manager_unlock(nr_rlc_ue_manager);
   return avail_kb;
+}
+
+int nr_rlc_reestablish_bh_rlc_channel(int ue_id, uint16_t bh_rlc_ch_id)
+{
+  if (!nr_rlc_ue_manager)
+    return -1;
+  nr_rlc_manager_lock(nr_rlc_ue_manager);
+  nr_rlc_ue_t *ue = nr_rlc_manager_get_ue(nr_rlc_ue_manager, ue_id);
+  nr_rlc_bh_channel_t *ch = find_bh_ch_by_ch_id(ue, bh_rlc_ch_id);
+  if (!ch || !ch->entity) {
+    nr_rlc_manager_unlock(nr_rlc_ue_manager);
+    return -1;
+  }
+  ch->entity->reestablishment(ch->entity);
+  notify_bh_avail_buf_kb(ch);
+  nr_rlc_manager_unlock(nr_rlc_ue_manager);
+  return 0;
+}
+
+int nr_rlc_update_bh_rlc_peer(int ue_id, uint16_t bh_rlc_ch_id, uint16_t new_peer_bap_addr)
+{
+  if (!nr_rlc_ue_manager)
+    return -1;
+  nr_rlc_manager_lock(nr_rlc_ue_manager);
+  nr_rlc_ue_t *ue = nr_rlc_manager_get_ue(nr_rlc_ue_manager, ue_id);
+  nr_rlc_bh_channel_t *ch = find_bh_ch_by_ch_id(ue, bh_rlc_ch_id);
+  if (!ch) {
+    nr_rlc_manager_unlock(nr_rlc_ue_manager);
+    return -1;
+  }
+  ch->peer_bap_addr = new_peer_bap_addr;
+  nr_rlc_manager_unlock(nr_rlc_ue_manager);
+  return 0;
+}
+
+void nr_rlc_bh_refresh_fc_feedback(int ue_id)
+{
+  if (!nr_rlc_ue_manager)
+    return;
+  nr_rlc_manager_lock(nr_rlc_ue_manager);
+  nr_rlc_ue_t *ue = nr_rlc_manager_get_ue(nr_rlc_ue_manager, ue_id);
+  if (ue) {
+    for (int i = 0; i < NR_MAX_BH_RLC_CH; i++) {
+      if (ue->bh_ch[i].active) {
+        notify_bh_avail_buf_kb(&ue->bh_ch[i]);
+      }
+    }
+  }
+  nr_rlc_manager_unlock(nr_rlc_ue_manager);
 }

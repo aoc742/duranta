@@ -604,6 +604,348 @@ TEST(NrBapIpcTest, MultipleCreateDestroyAndReconnectCycles)
   }
 }
 
+TEST(NrBapIpcTest, MtUpdateAndParentRouteCfgRoundTrip)
+{
+  TempDir tmp;
+  char uds_path[108];
+  snprintf(uds_path, sizeof(uds_path), "%s/pr.sock", tmp.path);
+
+  struct RouteCbCtx {
+    std::atomic<int> calls{0};
+    iab_ipc_parent_route_cfg_t last{};
+  } cb_ctx;
+
+  nr_bap_ipc_callbacks_t cbs = {};
+  cbs.ctx = &cb_ctx;
+  cbs.on_parent_route_cfg = [](void *c, const iab_ipc_parent_route_cfg_t *cfg) {
+    auto *rc = static_cast<RouteCbCtx *>(c);
+    rc->last = *cfg;
+    rc->calls.fetch_add(1, std::memory_order_release);
+  };
+
+  nr_bap_ipc_server_t srv;
+  ASSERT_EQ(nr_bap_ipc_start(&srv, uds_path, &cbs), 0);
+
+  iab_ipc_mt_ready_t init_ready = {};
+  init_ready.bap_address = 0x003;
+  init_ready.donor_bap_address = 0x001;
+  init_ready.parent_bap_address = 0x001;
+  init_ready.default_ul_path_id = 0;
+  init_ready.default_ul_bh_rlc_ch = 1;
+  ASSERT_EQ(nr_bap_ipc_publish_mt_ready(&srv, &init_ready), 0);
+
+  int cfd = connect_uds_client(uds_path);
+  ASSERT_GE(cfd, 0);
+
+  iab_ipc_hdr_t hdr = {};
+  std::vector<uint8_t> payload;
+  int efds[2] = {-1, -1};
+  int nfds = 0;
+  ASSERT_TRUE(recv_seqpacket_with_fds(cfd, &hdr, &payload, efds, &nfds));
+  EXPECT_EQ(hdr.msg_type, IAB_IPC_MSG_MT_READY);
+  ASSERT_EQ(nfds, 2);
+  close(efds[0]);
+  close(efds[1]);
+
+  // Client sends PARENT_ROUTE_CFG (16 bytes)
+  iab_ipc_parent_route_cfg_t route_cfg = {};
+  static_assert(sizeof(route_cfg) == 16, "wire ABI must be 16 bytes");
+  route_cfg.parent_bap_address = 0x002;
+  route_cfg.donor_bap_address = 0x001;
+  route_cfg.default_ul_path_id = 3;
+  route_cfg.default_ul_bh_rlc_ch = 2;
+  route_cfg.replace_routes = 1;
+
+  struct {
+    iab_ipc_hdr_t hdr;
+    iab_ipc_parent_route_cfg_t cfg;
+  } __attribute__((packed)) wire = {};
+  wire.hdr.magic = IAB_IPC_MAGIC;
+  wire.hdr.version = IAB_IPC_VERSION;
+  wire.hdr.msg_type = IAB_IPC_MSG_PARENT_ROUTE_CFG;
+  wire.hdr.payload_len = sizeof(route_cfg);
+  wire.cfg = route_cfg;
+  ASSERT_EQ(send(cfd, &wire, sizeof(wire), 0), static_cast<ssize_t>(sizeof(wire)));
+
+  for (int i = 0; i < 100 && cb_ctx.calls.load(std::memory_order_acquire) == 0; ++i) {
+    usleep(5000);
+  }
+  ASSERT_EQ(cb_ctx.calls.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(cb_ctx.last.parent_bap_address, 0x002u);
+  EXPECT_EQ(cb_ctx.last.donor_bap_address, 0x001u);
+  EXPECT_EQ(cb_ctx.last.default_ul_path_id, 3u);
+  EXPECT_EQ(cb_ctx.last.default_ul_bh_rlc_ch, 2u);
+  EXPECT_EQ(cb_ctx.last.replace_routes, 1u);
+
+  // Server pushes MT_UPDATE (0 fds) to connected client
+  iab_ipc_mt_ready_t upd = init_ready;
+  upd.parent_bap_address = 0x002;
+  upd.default_ul_path_id = 3;
+  upd.default_ul_bh_rlc_ch = 2;
+  ASSERT_EQ(nr_bap_ipc_publish_mt_update(&srv, &upd), 0);
+
+  int ufds[2] = {-1, -1};
+  int nufds = 0;
+  ASSERT_TRUE(recv_seqpacket_with_fds(cfd, &hdr, &payload, ufds, &nufds));
+  EXPECT_EQ(hdr.msg_type, IAB_IPC_MSG_MT_UPDATE);
+  EXPECT_EQ(nufds, 0);
+  ASSERT_EQ(payload.size(), sizeof(iab_ipc_mt_ready_t));
+  iab_ipc_mt_ready_t rx_upd = {};
+  memcpy(&rx_upd, payload.data(), sizeof(rx_upd));
+  EXPECT_EQ(rx_upd.parent_bap_address, 0x002u);
+  EXPECT_EQ(rx_upd.default_ul_path_id, 3u);
+  EXPECT_EQ(rx_upd.default_ul_bh_rlc_ch, 2u);
+
+  close(cfd);
+  nr_bap_ipc_stop(&srv);
+}
+
+TEST(NrBapIpcTest, BapRouteCfgRoundTrip)
+{
+  TempDir tmp;
+  char uds_path[108];
+  snprintf(uds_path, sizeof(uds_path), "%s/br.sock", tmp.path);
+
+  struct RouteCbCtx {
+    std::atomic<int> calls{0};
+    iab_ipc_bap_route_cfg_t last{};
+  } cb_ctx;
+
+  nr_bap_ipc_callbacks_t cbs = {};
+  cbs.ctx = &cb_ctx;
+  cbs.on_bap_route_cfg = [](void *c, const iab_ipc_bap_route_cfg_t *cfg) {
+    auto *rc = static_cast<RouteCbCtx *>(c);
+    rc->last = *cfg;
+    rc->calls.fetch_add(1, std::memory_order_release);
+  };
+
+  nr_bap_ipc_server_t srv;
+  ASSERT_EQ(nr_bap_ipc_start(&srv, uds_path, &cbs), 0);
+
+  int cfd = connect_uds_client(uds_path);
+  ASSERT_GE(cfd, 0);
+
+  iab_ipc_bap_route_cfg_t bcfg = {};
+  static_assert(sizeof(bcfg) == 16, "iab_ipc_bap_route_cfg_t must be 16 bytes");
+  bcfg.bap_address = 0x003;
+  bcfg.bap_path_id = 0;
+  bcfg.next_hop_bap_address = 0x003;
+  bcfg.is_remove = 0;
+
+  struct {
+    iab_ipc_hdr_t hdr;
+    iab_ipc_bap_route_cfg_t cfg;
+  } __attribute__((packed)) wire = {};
+  wire.hdr.magic = IAB_IPC_MAGIC;
+  wire.hdr.version = IAB_IPC_VERSION;
+  wire.hdr.msg_type = IAB_IPC_MSG_BAP_ROUTE_CFG;
+  wire.hdr.payload_len = sizeof(bcfg);
+  wire.cfg = bcfg;
+  ASSERT_EQ(send(cfd, &wire, sizeof(wire), 0), static_cast<ssize_t>(sizeof(wire)));
+
+  for (int i = 0; i < 100 && cb_ctx.calls.load(std::memory_order_acquire) == 0; ++i) {
+    usleep(5000);
+  }
+  ASSERT_EQ(cb_ctx.calls.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(cb_ctx.last.bap_address, 0x003u);
+  EXPECT_EQ(cb_ctx.last.bap_path_id, 0u);
+  EXPECT_EQ(cb_ctx.last.next_hop_bap_address, 0x003u);
+  EXPECT_EQ(cb_ctx.last.is_remove, 0u);
+
+  wire.cfg.is_remove = 1;
+  ASSERT_EQ(send(cfd, &wire, sizeof(wire), 0), static_cast<ssize_t>(sizeof(wire)));
+  for (int i = 0; i < 100 && cb_ctx.calls.load(std::memory_order_acquire) < 2; ++i) {
+    usleep(5000);
+  }
+  ASSERT_EQ(cb_ctx.calls.load(std::memory_order_acquire), 2);
+  EXPECT_EQ(cb_ctx.last.is_remove, 1u);
+
+  close(cfd);
+  nr_bap_ipc_stop(&srv);
+}
+
+TEST(NrBapIpcTest, DuToMtBackpressureRetryDeliversWithoutDrop)
+{
+  TempDir tmp;
+  char uds_path[108];
+  snprintf(uds_path, sizeof(uds_path), "%s/bp.sock", tmp.path);
+
+  struct BackpressureCtx {
+    nr_bap_ipc_server_t *srv = nullptr;
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::atomic<int> attempts{0};
+    std::vector<uint64_t> observed_read_idx;
+    std::vector<std::vector<uint8_t>> delivered_pdus;
+    std::vector<uint16_t> delivered_next_hops;
+    std::vector<uint16_t> delivered_egress_chs;
+  } bp_ctx;
+
+  nr_bap_ipc_callbacks_t cbs = {};
+  cbs.ctx = &bp_ctx;
+  cbs.on_du_to_mt_pdu = [](void *c,
+                          uint16_t /*prior_hop*/,
+                          uint16_t next_hop,
+                          uint16_t /*ingress_ch*/,
+                          uint16_t egress_ch,
+                          uint16_t /*flags*/,
+                          const uint8_t *pdu,
+                          size_t pdu_len) -> int {
+    auto *b = static_cast<BackpressureCtx *>(c);
+    const int call_idx = b->attempts.fetch_add(1, std::memory_order_acq_rel);
+    const uint64_t cur_read_idx = b->srv->shm->du_to_mt.read_idx.load(std::memory_order_acquire);
+    {
+      std::lock_guard<std::mutex> lk(b->mtx);
+      b->observed_read_idx.push_back(cur_read_idx);
+    }
+    if (call_idx < 3) {
+      return -EAGAIN;
+    }
+    {
+      std::lock_guard<std::mutex> lk(b->mtx);
+      b->delivered_pdus.emplace_back(pdu, pdu + pdu_len);
+      b->delivered_next_hops.push_back(next_hop);
+      b->delivered_egress_chs.push_back(egress_ch);
+    }
+    b->cv.notify_all();
+    return 0;
+  };
+
+  nr_bap_ipc_server_t srv;
+  bp_ctx.srv = &srv;
+  ASSERT_EQ(nr_bap_ipc_start(&srv, uds_path, &cbs), 0);
+
+  const uint8_t pdu1[12] = {0x80, 0x01, 0x02, 0x03, 0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44};
+  const uint8_t pdu2[8] = {0x80, 0x04, 0x05, 0x06, 0xee, 0xff, 0x77, 0x88};
+
+  // Push PDU #1 into du_to_mt ring
+  {
+    const uint64_t w = srv.shm->du_to_mt.write_idx.load(std::memory_order_relaxed);
+    iab_shm_slot_t &slot = srv.shm->du_to_mt.slots[w & (IAB_IPC_SHM_RING_CAP - 1u)];
+    slot.prior_hop_bap = 0x002u;
+    slot.next_hop_bap = 0x001u;
+    slot.ingress_ch = 1u;
+    slot.egress_ch = 2u;
+    slot.pdu_len = sizeof(pdu1);
+    slot.flags = IAB_SHM_FLAG_PRE_ROUTED;
+    memcpy(slot.data, pdu1, sizeof(pdu1));
+    srv.shm->du_to_mt.write_idx.store(w + 1u, std::memory_order_release);
+    const uint64_t one = 1;
+    ASSERT_EQ(write(srv.du_to_mt_efd, &one, sizeof(one)), static_cast<ssize_t>(sizeof(one)));
+  }
+
+  {
+    std::unique_lock<std::mutex> lk(bp_ctx.mtx);
+    ASSERT_TRUE(bp_ctx.cv.wait_for(lk, std::chrono::seconds(2), [&] { return bp_ctx.delivered_pdus.size() >= 1u; }));
+  }
+
+  // Push PDU #2 and verify immediate delivery without further backpressure
+  {
+    const uint64_t w = srv.shm->du_to_mt.write_idx.load(std::memory_order_relaxed);
+    iab_shm_slot_t &slot = srv.shm->du_to_mt.slots[w & (IAB_IPC_SHM_RING_CAP - 1u)];
+    slot.prior_hop_bap = 0x002u;
+    slot.next_hop_bap = 0x001u;
+    slot.ingress_ch = 1u;
+    slot.egress_ch = 3u;
+    slot.pdu_len = sizeof(pdu2);
+    slot.flags = IAB_SHM_FLAG_PRE_ROUTED;
+    memcpy(slot.data, pdu2, sizeof(pdu2));
+    srv.shm->du_to_mt.write_idx.store(w + 1u, std::memory_order_release);
+    const uint64_t one = 1;
+    ASSERT_EQ(write(srv.du_to_mt_efd, &one, sizeof(one)), static_cast<ssize_t>(sizeof(one)));
+  }
+
+  {
+    std::unique_lock<std::mutex> lk(bp_ctx.mtx);
+    ASSERT_TRUE(bp_ctx.cv.wait_for(lk, std::chrono::seconds(2), [&] { return bp_ctx.delivered_pdus.size() >= 2u; }));
+    EXPECT_EQ(bp_ctx.attempts.load(std::memory_order_acquire), 5);
+    ASSERT_EQ(bp_ctx.observed_read_idx.size(), 5u);
+    // First 4 calls (3x -EAGAIN + 1x success) must observe read_idx == 0 before advancing
+    EXPECT_EQ(bp_ctx.observed_read_idx[0], 0u);
+    EXPECT_EQ(bp_ctx.observed_read_idx[1], 0u);
+    EXPECT_EQ(bp_ctx.observed_read_idx[2], 0u);
+    EXPECT_EQ(bp_ctx.observed_read_idx[3], 0u);
+    // Second PDU must observe read_idx == 1
+    EXPECT_EQ(bp_ctx.observed_read_idx[4], 1u);
+
+    ASSERT_EQ(bp_ctx.delivered_pdus[0].size(), sizeof(pdu1));
+    EXPECT_EQ(memcmp(bp_ctx.delivered_pdus[0].data(), pdu1, sizeof(pdu1)), 0);
+    EXPECT_EQ(bp_ctx.delivered_next_hops[0], 0x001u);
+    EXPECT_EQ(bp_ctx.delivered_egress_chs[0], 2u);
+
+    ASSERT_EQ(bp_ctx.delivered_pdus[1].size(), sizeof(pdu2));
+    EXPECT_EQ(memcmp(bp_ctx.delivered_pdus[1].data(), pdu2, sizeof(pdu2)), 0);
+    EXPECT_EQ(bp_ctx.delivered_egress_chs[1], 3u);
+  }
+  EXPECT_EQ(srv.shm->du_to_mt.read_idx.load(std::memory_order_acquire), 2u);
+
+  nr_bap_ipc_stop(&srv);
+}
+
+TEST(NrBapIpcTest, StopExitsImmediatelyDuringDuToMtBackpressure)
+{
+  TempDir tmp;
+  char uds_path[108];
+  snprintf(uds_path, sizeof(uds_path), "%s/stop.sock", tmp.path);
+
+  struct StopCtx {
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::atomic<int> attempts{0};
+  } stop_ctx;
+
+  nr_bap_ipc_callbacks_t cbs = {};
+  cbs.ctx = &stop_ctx;
+  cbs.on_du_to_mt_pdu = [](void *c,
+                          uint16_t /*prior_hop*/,
+                          uint16_t /*next_hop*/,
+                          uint16_t /*ingress_ch*/,
+                          uint16_t /*egress_ch*/,
+                          uint16_t /*flags*/,
+                          const uint8_t * /*pdu*/,
+                          size_t /*pdu_len*/) -> int {
+    auto *s = static_cast<StopCtx *>(c);
+    s->attempts.fetch_add(1, std::memory_order_release);
+    s->cv.notify_all();
+    return -EAGAIN;
+  };
+
+  nr_bap_ipc_server_t srv;
+  ASSERT_EQ(nr_bap_ipc_start(&srv, uds_path, &cbs), 0);
+
+  const uint8_t pdu[16] = {0x80, 0x01, 0x02, 0x03};
+  {
+    const uint64_t w = srv.shm->du_to_mt.write_idx.load(std::memory_order_relaxed);
+    iab_shm_slot_t &slot = srv.shm->du_to_mt.slots[w & (IAB_IPC_SHM_RING_CAP - 1u)];
+    slot.prior_hop_bap = 0x002u;
+    slot.next_hop_bap = 0x001u;
+    slot.ingress_ch = 1u;
+    slot.egress_ch = 2u;
+    slot.pdu_len = sizeof(pdu);
+    slot.flags = IAB_SHM_FLAG_PRE_ROUTED;
+    memcpy(slot.data, pdu, sizeof(pdu));
+    srv.shm->du_to_mt.write_idx.store(w + 1u, std::memory_order_release);
+    const uint64_t one = 1;
+    ASSERT_EQ(write(srv.du_to_mt_efd, &one, sizeof(one)), static_cast<ssize_t>(sizeof(one)));
+  }
+
+  {
+    std::unique_lock<std::mutex> lk(stop_ctx.mtx);
+    ASSERT_TRUE(stop_ctx.cv.wait_for(lk, std::chrono::seconds(2), [&] {
+      return stop_ctx.attempts.load(std::memory_order_acquire) >= 1;
+    }));
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  nr_bap_ipc_stop(&srv);
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+  // Must wake immediately on rx_stop_efd rather than sleeping through the 500 ms retry window
+  EXPECT_LT(elapsed_ms, 150);
+  EXPECT_LT(stop_ctx.attempts.load(std::memory_order_acquire), 50);
+}
+
 } // namespace
 
 int main(int argc, char **argv)

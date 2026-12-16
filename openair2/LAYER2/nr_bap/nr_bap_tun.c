@@ -112,7 +112,22 @@ static void *bap_tun_reader_main(void *arg)
         }
         __atomic_fetch_add(&tun->tx_tun_packets, 1, __ATOMIC_RELAXED);
         if (tun->bap != NULL) {
-          const int txrc = nr_bap_tun_classify_and_tx(tun->bap, pkt_buf, (size_t)n);
+          int txrc = nr_bap_tun_classify_and_tx(tun->bap, pkt_buf, (size_t)n);
+          int backoff_ms = 2;
+          int elapsed_ms = 0;
+          const int max_retry_ms = 1000;
+          while (txrc == -EAGAIN && __atomic_load_n(&tun->running, __ATOMIC_ACQUIRE) != 0 && elapsed_ms < max_retry_ms) {
+            struct pollfd stop_pfd = {.fd = tun->stop_efd, .events = POLLIN, .revents = 0};
+            const int sprc = poll(&stop_pfd, 1, backoff_ms);
+            if (sprc > 0 && (stop_pfd.revents & POLLIN) != 0) {
+              return NULL;
+            }
+            elapsed_ms += backoff_ms;
+            if (backoff_ms < 10) {
+              backoff_ms = (backoff_ms * 2 > 10) ? 10 : backoff_ms * 2;
+            }
+            txrc = nr_bap_tun_classify_and_tx(tun->bap, pkt_buf, (size_t)n);
+          }
           if (txrc != 0) {
             __atomic_fetch_add(&tun->tun_drop_errors, 1, __ATOMIC_RELAXED);
           }

@@ -109,6 +109,8 @@ typedef struct {
 
   uint16_t child_peers[NR_BAP_MAX_CHILD_PEERS];
   size_t num_child_peers;
+  uint16_t downstream_peers[NR_BAP_MAX_CHILD_PEERS];
+  size_t num_downstream_peers;
   bool propagated_rlf_to_children;
 
   uint64_t now_ms;
@@ -119,6 +121,7 @@ int nr_bap_entity_init(nr_bap_entity_t *ent, const nr_bap_entity_config_t *cfg, 
 void nr_bap_entity_destroy(nr_bap_entity_t *ent);
 
 int nr_bap_entity_add_route(nr_bap_entity_t *ent, const nr_bap_routing_id_t *id, uint16_t next_hop);
+int nr_bap_entity_add_downstream_route(nr_bap_entity_t *ent, const nr_bap_routing_id_t *id, uint16_t next_hop);
 int nr_bap_entity_remove_route(nr_bap_entity_t *ent, const nr_bap_routing_id_t *id);
 int nr_bap_entity_add_rewrite(nr_bap_entity_t *ent, const nr_bap_rewrite_entry_t *entry);
 int nr_bap_entity_remove_rewrite(nr_bap_entity_t *ent, const nr_bap_routing_id_t *ingress_id);
@@ -157,6 +160,7 @@ int nr_bap_entity_send_transit_pdu(nr_bap_entity_t *ent,
 int nr_bap_entity_send_fc_polling(nr_bap_entity_t *ent, uint16_t peer);
 int nr_bap_entity_trigger_bh_rlf(nr_bap_entity_t *ent, uint16_t peer);
 int nr_bap_entity_trigger_bh_rlf_recovery(nr_bap_entity_t *ent, uint16_t peer);
+bool nr_bap_entity_has_alternate_up_path(nr_bap_entity_t *ent, uint16_t failed_peer);
 nr_bap_bh_rlf_state_t nr_bap_entity_get_bh_rlf_state(nr_bap_entity_t *ent, uint16_t peer);
 void nr_bap_entity_on_timer_tick_ms(nr_bap_entity_t *ent, uint64_t now_ms);
 void nr_bap_entity_get_stats(nr_bap_entity_t *ent, nr_bap_stats_t *out_stats);

@@ -40,13 +40,15 @@ extern "C" {
 #define IAB_IPC_UDS_PATH_MAX      108u
 
 enum iab_ipc_msg_type {
-  IAB_IPC_MSG_MT_READY        = 1,
-  IAB_IPC_MSG_DU_READY        = 2,
-  IAB_IPC_MSG_TIMING_SYNC     = 3,
-  IAB_IPC_MSG_TDD_HSNA_CFG    = 4,
-  IAB_IPC_MSG_PRE_BSR_TRIGGER = 5,
-  IAB_IPC_MSG_BH_RLF_EVENT    = 6,
-  IAB_IPC_MSG_MT_UPDATE       = 7,
+  IAB_IPC_MSG_MT_READY         = 1,
+  IAB_IPC_MSG_DU_READY         = 2,
+  IAB_IPC_MSG_TIMING_SYNC      = 3,
+  IAB_IPC_MSG_TDD_HSNA_CFG     = 4,
+  IAB_IPC_MSG_PRE_BSR_TRIGGER  = 5,
+  IAB_IPC_MSG_BH_RLF_EVENT     = 6,
+  IAB_IPC_MSG_MT_UPDATE        = 7,
+  IAB_IPC_MSG_PARENT_ROUTE_CFG = 8,
+  IAB_IPC_MSG_BAP_ROUTE_CFG    = 9,
 };
 
 enum iab_ipc_bh_rlf_state {
@@ -123,6 +125,23 @@ typedef struct iab_ipc_bh_rlf_event {
   uint32_t cause;
 } iab_ipc_bh_rlf_event_t; /* 8 bytes */
 
+typedef struct iab_ipc_parent_route_cfg {
+  uint16_t parent_bap_address;
+  uint16_t donor_bap_address;
+  uint16_t default_ul_path_id;
+  uint16_t default_ul_bh_rlc_ch;
+  uint8_t  replace_routes;
+  uint8_t  reserved[7];
+} iab_ipc_parent_route_cfg_t; /* 16 bytes */
+
+typedef struct iab_ipc_bap_route_cfg {
+  uint16_t bap_address;
+  uint16_t bap_path_id;
+  uint16_t next_hop_bap_address;
+  uint8_t  is_remove; /* 0 = add/update, 1 = remove */
+  uint8_t  reserved[9];
+} iab_ipc_bap_route_cfg_t; /* 16 bytes */
+
 typedef struct iab_shm_slot {
   uint16_t prior_hop_bap;
   uint16_t next_hop_bap;
@@ -163,6 +182,8 @@ IAB_IPC_STATIC_ASSERT(sizeof(iab_ipc_timing_sync_t) == 24, "iab_ipc_timing_sync_
 IAB_IPC_STATIC_ASSERT(sizeof(iab_ipc_tdd_hsna_cfg_t) == 484, "iab_ipc_tdd_hsna_cfg_t must be 484 bytes");
 IAB_IPC_STATIC_ASSERT(sizeof(iab_ipc_pre_bsr_trigger_t) == 8, "iab_ipc_pre_bsr_trigger_t must be 8 bytes");
 IAB_IPC_STATIC_ASSERT(sizeof(iab_ipc_bh_rlf_event_t) == 8, "iab_ipc_bh_rlf_event_t must be 8 bytes");
+IAB_IPC_STATIC_ASSERT(sizeof(iab_ipc_parent_route_cfg_t) == 16, "iab_ipc_parent_route_cfg_t must be 16 bytes");
+IAB_IPC_STATIC_ASSERT(sizeof(iab_ipc_bap_route_cfg_t) == 16, "iab_ipc_bap_route_cfg_t must be 16 bytes");
 IAB_IPC_STATIC_ASSERT(sizeof(iab_shm_slot_t) == IAB_IPC_SHM_SLOT_BYTES, "iab_shm_slot_t must be 2112 bytes");
 IAB_IPC_STATIC_ASSERT(offsetof(iab_shm_slot_t, data) == 64, "iab_shm_slot_t::data must start at cacheline 64");
 IAB_IPC_STATIC_ASSERT(offsetof(iab_shm_spsc_ring_t, write_idx) == 0, "write_idx offset must be 0");
@@ -185,6 +206,8 @@ typedef struct nr_bap_ipc_callbacks {
   void (*on_timing_sync)(void *ctx, const iab_ipc_timing_sync_t *sync);
   void (*on_tdd_hsna_cfg)(void *ctx, const iab_ipc_tdd_hsna_cfg_t *cfg);
   void (*on_bh_rlf_event)(void *ctx, const iab_ipc_bh_rlf_event_t *evt);
+  void (*on_parent_route_cfg)(void *ctx, const iab_ipc_parent_route_cfg_t *cfg);
+  void (*on_bap_route_cfg)(void *ctx, const iab_ipc_bap_route_cfg_t *cfg);
   void *ctx;
 } nr_bap_ipc_callbacks_t;
 
@@ -220,6 +243,7 @@ int nr_bap_ipc_start(nr_bap_ipc_server_t *srv, const char *uds_path, const nr_ba
 void nr_bap_ipc_stop(nr_bap_ipc_server_t *srv);
 
 int nr_bap_ipc_publish_mt_ready(nr_bap_ipc_server_t *srv, const iab_ipc_mt_ready_t *ready);
+int nr_bap_ipc_publish_mt_update(nr_bap_ipc_server_t *srv, const iab_ipc_mt_ready_t *update);
 int nr_bap_ipc_send_bh_rlf(nr_bap_ipc_server_t *srv, const iab_ipc_bh_rlf_event_t *evt);
 int nr_bap_ipc_send_timing_sync(nr_bap_ipc_server_t *srv, const iab_ipc_timing_sync_t *sync);
 int nr_bap_ipc_send_hsna_cfg(nr_bap_ipc_server_t *srv, const iab_ipc_tdd_hsna_cfg_t *cfg);

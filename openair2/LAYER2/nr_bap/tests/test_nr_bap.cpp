@@ -1167,6 +1167,318 @@ TEST(nr_bap_entity, ul_forwarding_with_transit_cb_respects_no_default_ul_and_alt
   }
 }
 
+TEST(nr_bap_entity, fc_periodic_feedback_uses_default_ul_bh_rlc_ch)
+{
+  MockEntityCtx ctx;
+  nr_bap_entity_t ent;
+  nr_bap_entity_config_t cfg = make_default_cfg(0x003, NR_BAP_ROLE_IAB_MT);
+  cfg.has_default_ul = true;
+  cfg.default_ul_routing_id = {0x001, 0};
+  cfg.default_ul_next_hop = 0x001;
+  cfg.default_ul_bh_rlc_ch = 3;
+  cfg.bap_ctrl_pdu_ch = 0; // Verify fallback to default_ul_bh_rlc_ch
+  cfg.fc_feedback_type = NR_BAP_FC_PER_BH_RLC_CH;
+  cfg.fc_feedback_period_ms = 20;
+
+  const nr_bap_entity_callbacks_t cbs = {mock_tx_rlc_cb, mock_rx_tun_cb, &kMockCtrlCbs, &ctx, nullptr, nullptr};
+  ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+  ASSERT_EQ(nr_bap_entity_set_local_bh_rlc_avail_buf_kb(&ent, 3, 512), 0);
+
+  nr_bap_entity_on_timer_tick_ms(&ent, 10);
+  EXPECT_EQ(ctx.tx_pdus.size(), 1u);
+  EXPECT_EQ(ctx.tx_pdus[0].next_hop, 0x001u);
+  EXPECT_EQ(ctx.tx_pdus[0].egress_ch, 3u);
+
+  nr_bap_entity_on_timer_tick_ms(&ent, 20);
+  EXPECT_EQ(ctx.tx_pdus.size(), 1u);
+
+  nr_bap_entity_on_timer_tick_ms(&ent, 30);
+  EXPECT_EQ(ctx.tx_pdus.size(), 2u);
+  EXPECT_EQ(ctx.tx_pdus[1].egress_ch, 3u);
+
+  nr_bap_entity_destroy(&ent);
+}
+
+TEST(nr_bap_entity, pre_proc32_single_parent_ctrl_pdu_fallback)
+{
+  MockEntityCtx ctx;
+  nr_bap_entity_t ent;
+  nr_bap_entity_config_t cfg = make_default_cfg(0x003, NR_BAP_ROLE_IAB_MT);
+  cfg.has_default_ul = true;
+  cfg.default_ul_routing_id = {0x001, 0};
+  cfg.default_ul_next_hop = 0x001;
+  cfg.default_ul_bh_rlc_ch = 1;
+  cfg.bap_ctrl_pdu_ch = 1;
+  cfg.fc_feedback_type = NR_BAP_FC_PER_BH_RLC_CH;
+
+  const nr_bap_entity_callbacks_t cbs = {mock_tx_rlc_cb, mock_rx_tun_cb, &kMockCtrlCbs, &ctx, nullptr, nullptr};
+  ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+  const nr_bap_routing_id_t def_id = {0x001, 0};
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &def_id, 0x001), 0);
+  // Adding a colocated-DU downstream child route must NOT suppress pre_proc32_fallback
+  const nr_bap_routing_id_t dl_child = {0x004, 0};
+  ASSERT_EQ(nr_bap_entity_add_downstream_route(&ent, &dl_child, 0x004), 0);
+
+  nr_bap_traffic_map_entry_t tmap = {};
+  tmap.dst_ip = nr_bap_ip_addr_from_ipv4_be(htonl(0x0a350002u), 32);
+  tmap.routing_id = def_id;
+  tmap.next_hop = 0x001;
+  tmap.egress_ch = 1;
+  tmap.valid = true;
+  ASSERT_EQ(nr_bap_entity_add_traffic_map_ip(&ent, &tmap), 0);
+
+  // FC (avail=0 KB) from serving DU 0x002 before Proc-32 must throttle default UL peer 0x001
+  nr_bap_ctrl_pdu_t fc0 = {};
+  fc0.type = NR_BAP_CTRL_FC_PER_BH_RLC_CH;
+  fc0.num_entries = 1;
+  fc0.ch_entries[0] = {1, 0};
+  uint8_t fc_wire[16] = {};
+  size_t fc_len = 0;
+  ASSERT_EQ(nr_bap_encode_ctrl_pdu(fc_wire, sizeof(fc_wire), &fc0, &fc_len), 0);
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 0x002, 1, fc_wire, fc_len), 0);
+
+  const auto pkt = make_ipv4_pkt(htonl(0x0a350302u), htonl(0x0a350002u), 0, 0);
+  EXPECT_EQ(nr_bap_entity_handle_tx_sdu(&ent, pkt.data(), pkt.size()), -EAGAIN);
+
+  // FC replenish from 0x002 opens UL TX again
+  fc0.ch_entries[0] = {1, 64};
+  ASSERT_EQ(nr_bap_encode_ctrl_pdu(fc_wire, sizeof(fc_wire), &fc0, &fc_len), 0);
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 0x002, 1, fc_wire, fc_len), 0);
+  EXPECT_EQ(nr_bap_entity_handle_tx_sdu(&ent, pkt.data(), pkt.size()), 0);
+  EXPECT_EQ(ctx.tx_pdus.size(), 1u);
+
+  // BH_RLF_INDICATION from 0x002 marks single default UL peer 0x001 down
+  const uint8_t rlf_ind = static_cast<uint8_t>(NR_BAP_CTRL_BH_RLF_INDICATION << 3);
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 0x002, 1, &rlf_ind, 1), 0);
+  EXPECT_FALSE(nr_bap_entity_has_alternate_up_path(&ent, 0x001));
+  ASSERT_EQ(ctx.rlf_ind_peers.size(), 1u);
+  EXPECT_EQ(ctx.rlf_ind_peers[0], 0x001u);
+  EXPECT_EQ(nr_bap_entity_handle_tx_sdu(&ent, pkt.data(), pkt.size()), -EHOSTUNREACH);
+
+  // BH_RLF_RECOVERY_INDICATION from 0x002 brings default UL peer 0x001 back UP
+  const uint8_t rlf_rec = static_cast<uint8_t>(NR_BAP_CTRL_BH_RLF_RECOVERY_INDICATION << 3);
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 0x002, 1, &rlf_rec, 1), 0);
+  EXPECT_EQ(nr_bap_entity_handle_tx_sdu(&ent, pkt.data(), pkt.size()), 0);
+  EXPECT_EQ(ctx.tx_pdus.size(), 2u);
+
+  nr_bap_entity_destroy(&ent);
+}
+
+TEST(nr_bap_entity, bh_rlf_local_reroute_vs_propagation_and_recovery)
+{
+  MockEntityCtx ctx;
+  nr_bap_entity_t ent;
+  nr_bap_entity_config_t cfg = make_default_cfg(0x002, NR_BAP_ROLE_IAB_DU);
+  cfg.bap_ctrl_pdu_ch = 1;
+  const nr_bap_entity_callbacks_t cbs = {mock_tx_rlc_cb, mock_rx_tun_cb, &kMockCtrlCbs, &ctx, nullptr, nullptr};
+  ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+
+  const nr_bap_routing_id_t p1 = {0x001, 0};
+  const nr_bap_routing_id_t p2 = {0x001, 1};
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &p1, 0x001), 0);
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &p2, 0x004), 0);
+  ASSERT_EQ(nr_bap_entity_add_child_peer(&ent, 0x010), 0);
+
+  EXPECT_TRUE(nr_bap_entity_has_alternate_up_path(&ent, 0x001));
+
+  // Primary parent 0x001 fails while alternate parent 0x004 is UP -> local reroute, no child propagation
+  const uint8_t rlf_ind = static_cast<uint8_t>(NR_BAP_CTRL_BH_RLF_INDICATION << 3);
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 0x001, 1, &rlf_ind, 1), 0);
+  EXPECT_EQ(ctx.tx_pdus.size(), 0u);
+
+  // Alternate parent 0x004 also fails -> no alternate UP path remains -> propagate to child 0x010
+  EXPECT_FALSE(nr_bap_entity_has_alternate_up_path(&ent, 0x004));
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 0x004, 1, &rlf_ind, 1), 0);
+  ASSERT_EQ(ctx.tx_pdus.size(), 1u);
+  EXPECT_EQ(ctx.tx_pdus[0].next_hop, 0x010u);
+  EXPECT_EQ(ctx.tx_pdus[0].pdu[0], rlf_ind);
+
+  // Recovery on 0x004 propagates BH_RLF_RECOVERY_INDICATION downstream
+  const uint8_t rlf_rec = static_cast<uint8_t>(NR_BAP_CTRL_BH_RLF_RECOVERY_INDICATION << 3);
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 0x004, 1, &rlf_rec, 1), 0);
+  ASSERT_EQ(ctx.tx_pdus.size(), 2u);
+  EXPECT_EQ(ctx.tx_pdus[1].next_hop, 0x010u);
+  EXPECT_EQ(ctx.tx_pdus[1].pdu[0], rlf_rec);
+
+  nr_bap_entity_destroy(&ent);
+}
+
+TEST(nr_bap_tun, eagain_throttling_and_recovery_without_drop)
+{
+  MockEntityCtx ctx;
+  nr_bap_entity_t ent;
+  nr_bap_entity_config_t cfg = make_default_cfg(0x003, NR_BAP_ROLE_IAB_MT);
+  cfg.has_default_ul = true;
+  cfg.default_ul_routing_id = {0x001, 0};
+  cfg.default_ul_next_hop = 0x001;
+  cfg.default_ul_bh_rlc_ch = 1;
+  const nr_bap_entity_callbacks_t cbs = {mock_tx_rlc_cb, mock_rx_tun_cb, &kMockCtrlCbs, &ctx, nullptr, nullptr};
+  ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+  const nr_bap_routing_id_t def_id = {0x001, 0};
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &def_id, 0x001), 0);
+  // Adding a colocated-DU downstream child route must NOT suppress pre_proc32_fallback
+  const nr_bap_routing_id_t dl_child = {0x004, 0};
+  ASSERT_EQ(nr_bap_entity_add_downstream_route(&ent, &dl_child, 0x004), 0);
+
+  nr_bap_traffic_map_entry_t tmap = {};
+  tmap.dst_ip = nr_bap_ip_addr_from_ipv4_be(htonl(0x0a350002u), 32);
+  tmap.routing_id = def_id;
+  tmap.next_hop = 0x001;
+  tmap.egress_ch = 1;
+  tmap.valid = true;
+  ASSERT_EQ(nr_bap_entity_add_traffic_map_ip(&ent, &tmap), 0);
+
+  // Throttle peer 0x001 channel 1 with 0 KB available buffer
+  nr_bap_ctrl_pdu_t fc0 = {};
+  fc0.type = NR_BAP_CTRL_FC_PER_BH_RLC_CH;
+  fc0.num_entries = 1;
+  fc0.ch_entries[0] = {1, 0};
+  uint8_t fc_wire[16] = {};
+  size_t fc_len = 0;
+  ASSERT_EQ(nr_bap_encode_ctrl_pdu(fc_wire, sizeof(fc_wire), &fc0, &fc_len), 0);
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 0x001, 1, fc_wire, fc_len), 0);
+
+  int sv[2] = {-1, -1};
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv), 0);
+  fcntl(sv[0], F_SETFL, O_NONBLOCK);
+  nr_bap_tun_t tun;
+  ASSERT_EQ(nr_bap_tun_attach_fd(&tun, sv[0], "oaibap_test", &ent), 0);
+
+  const auto pkt = make_ipv4_pkt(htonl(0x0a350302u), htonl(0x0a350002u), 0, 0);
+  ASSERT_EQ(write(sv[1], pkt.data(), pkt.size()), static_cast<ssize_t>(pkt.size()));
+
+  usleep(40000);
+  EXPECT_EQ(ctx.tx_count.load(std::memory_order_acquire), 0u);
+  EXPECT_EQ(__atomic_load_n(&tun.tun_drop_errors, __ATOMIC_RELAXED), 0u);
+
+  // Open FC window -> reader thread recovers queued packet cleanly with zero drops
+  fc0.ch_entries[0] = {1, 64};
+  ASSERT_EQ(nr_bap_encode_ctrl_pdu(fc_wire, sizeof(fc_wire), &fc0, &fc_len), 0);
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 0x001, 1, fc_wire, fc_len), 0);
+
+  for (int i = 0; i < 50 && ctx.tx_count.load(std::memory_order_acquire) == 0u; ++i) {
+    usleep(5000);
+  }
+  EXPECT_EQ(ctx.tx_count.load(std::memory_order_acquire), 1u);
+  EXPECT_EQ(__atomic_load_n(&tun.tun_drop_errors, __ATOMIC_RELAXED), 0u);
+
+  nr_bap_tun_destroy(&tun);
+  close(sv[1]);
+  nr_bap_entity_destroy(&ent);
+}
+
+TEST(nr_bap_entity, dl_transit_applies_reroute_header_rewrite)
+{
+  TransitMockCtx ctx;
+  nr_bap_entity_t ent;
+  nr_bap_entity_config_t cfg = make_default_cfg(0x002, NR_BAP_ROLE_IAB_MT);
+  cfg.has_default_ul = true;
+  cfg.default_ul_routing_id = {0x001, 0};
+  cfg.default_ul_next_hop = 0x001;
+  cfg.default_ul_bh_rlc_ch = 1;
+
+  const nr_bap_entity_callbacks_t cbs = {
+      mock_tx_rlc_cb,
+      mock_rx_tun_cb,
+      &kMockCtrlCbs,
+      &ctx,
+      mock_tx_du_transit_cb,
+      nullptr,
+  };
+  ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+
+  // Primary route (0x003, path=0) -> 0x003 is DOWN; alternate route (0x003, path=5) -> 0x004 triggers local reroute
+  const nr_bap_routing_id_t p0 = {0x003, 0};
+  const nr_bap_routing_id_t p5 = {0x003, 5};
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &p0, 0x003), 0);
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &p5, 0x004), 0);
+  ASSERT_EQ(nr_bap_entity_trigger_bh_rlf(&ent, 0x003), 0);
+
+  uint8_t pdu[7] = {0};
+  const nr_bap_data_hdr_t hdr = {.routing_id = p0};
+  ASSERT_EQ(nr_bap_encode_data_hdr(pdu, &hdr), 0);
+  pdu[3] = 0xde;
+  pdu[4] = 0xad;
+  pdu[5] = 0xbe;
+  pdu[6] = 0xef;
+
+  ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 0x001, 1, pdu, sizeof(pdu)), 0);
+  ASSERT_EQ(ctx.du_transit.size(), 1u);
+  EXPECT_EQ(ctx.du_transit[0].next_hop, 0x004u);
+  nr_bap_data_hdr_t out_hdr = {};
+  ASSERT_EQ(nr_bap_decode_data_hdr(ctx.du_transit[0].pdu.data(), ctx.du_transit[0].pdu.size(), &out_hdr), 0);
+  EXPECT_EQ(out_hdr.routing_id.bap_address, 0x003u);
+  EXPECT_EQ(out_hdr.routing_id.path_id, 5u);
+
+  nr_bap_entity_destroy(&ent);
+}
+
+TEST(nr_bap_entity, iab_mt_colocated_du_downstream_route_excluded_from_alt_up_parent)
+{
+  struct LocalRlfCtx {
+    MockEntityCtx base;
+    std::vector<std::pair<uint16_t, bool>> local_rlf_events;
+  } ctx;
+  auto on_local_bh_rlf_cb = [](void *raw_ctx, uint16_t peer, bool has_alt_parent) {
+    auto *c = static_cast<LocalRlfCtx *>(raw_ctx);
+    c->local_rlf_events.emplace_back(peer, has_alt_parent);
+  };
+
+  nr_bap_entity_t ent;
+  nr_bap_entity_config_t cfg = make_default_cfg(0x002, NR_BAP_ROLE_IAB_MT);
+  cfg.has_default_ul = true;
+  cfg.default_ul_routing_id = {0x001, 0};
+  cfg.default_ul_next_hop = 0x001;
+  cfg.default_ul_bh_rlc_ch = 1;
+  cfg.bap_ctrl_pdu_ch = 1;
+
+  const nr_bap_entity_callbacks_t cbs = {
+      mock_tx_rlc_cb,
+      mock_rx_tun_cb,
+      &kMockCtrlCbs,
+      &ctx,
+      nullptr,
+      on_local_bh_rlf_cb,
+  };
+  ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+
+  // Primary upstream route toward Donor 0x001 via parent 0x001
+  const nr_bap_routing_id_t ul_primary = {0x001, 0};
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &ul_primary, 0x001), 0);
+
+  // Colocated-DU child DL routes (0x003, 0x005): MUST NOT count as alternate upstream parent nor join child_peers!
+  const nr_bap_routing_id_t dl_child_3 = {0x003, 0};
+  const nr_bap_routing_id_t dl_child_5 = {0x005, 0};
+  ASSERT_EQ(nr_bap_entity_add_downstream_route(&ent, &dl_child_3, 0x003), 0);
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &dl_child_5, 0x005), 0);
+  EXPECT_EQ(ent.num_child_peers, 0u);
+  EXPECT_EQ(ent.num_downstream_peers, 1u);
+
+  EXPECT_FALSE(nr_bap_entity_has_alternate_up_path(&ent, 0x001));
+  ASSERT_EQ(nr_bap_entity_trigger_bh_rlf(&ent, 0x001), 0);
+  ASSERT_EQ(ctx.local_rlf_events.size(), 1u);
+  EXPECT_EQ(ctx.local_rlf_events[0].first, 0x001u);
+  EXPECT_FALSE(ctx.local_rlf_events[0].second);
+  EXPECT_EQ(ctx.base.tx_pdus.size(), 0u);
+
+  // Recover 0x001 and add a real alternate upstream route toward Donor 0x001 via parent 0x004
+  ASSERT_EQ(nr_bap_entity_trigger_bh_rlf_recovery(&ent, 0x001), 0);
+  const nr_bap_routing_id_t ul_alt = {0x001, 1};
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &ul_alt, 0x004), 0);
+  EXPECT_TRUE(nr_bap_entity_has_alternate_up_path(&ent, 0x001));
+
+  ASSERT_EQ(nr_bap_entity_trigger_bh_rlf(&ent, 0x001), 0);
+  ASSERT_EQ(ctx.local_rlf_events.size(), 2u);
+  EXPECT_EQ(ctx.local_rlf_events[1].first, 0x001u);
+  EXPECT_TRUE(ctx.local_rlf_events[1].second);
+
+  // Verify removing downstream route cleans downstream_peers
+  ASSERT_EQ(nr_bap_entity_remove_route(&ent, &dl_child_3), 0);
+  EXPECT_EQ(ent.num_downstream_peers, 0u);
+
+  nr_bap_entity_destroy(&ent);
+}
+
 } // namespace
 
 int main(int argc, char **argv)

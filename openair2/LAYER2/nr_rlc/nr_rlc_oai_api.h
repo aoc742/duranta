@@ -122,6 +122,9 @@ int nr_rlc_add_bh_rlc_channel(int ue_id,
                               void *bap_ctx,
                               uint32_t tx_buf_cap_bytes);
 void nr_rlc_release_bh_rlc_channel(int ue_id, logical_chan_id_t bh_lcid);
+int nr_rlc_reestablish_bh_rlc_channel(int ue_id, uint16_t bh_rlc_ch_id);
+int nr_rlc_update_bh_rlc_peer(int ue_id, uint16_t bh_rlc_ch_id, uint16_t new_peer_bap_addr);
+void nr_rlc_bh_refresh_fc_feedback(int ue_id);
 int nr_rlc_bh_data_req(int ue_id, uint16_t bh_rlc_ch_id, const uint8_t *buf, size_t len);
 uint32_t nr_rlc_bh_get_avail_buf_kb(int ue_id, uint16_t bh_rlc_ch_id);
 
