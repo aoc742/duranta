@@ -28,6 +28,10 @@
 #include "PHY_INTERFACE/phy_interface_vars.h"
 #include "openair1/SIMULATION/TOOLS/sim.h"
 #include "openair2/RRC/NR_UE/L2_interface_ue.h"
+#include "openair2/RRC/NR_UE/rrc_defs.h"
+#include "openair2/LAYER2/nr_bap/nr_bap_ipc.h"
+#include "openair2/LAYER2/nr_bap/nr_bap_ipsec.h"
+#include "openair2/LAYER2/nr_bap/nr_bap_tun.h"
 #include "openair1/PHY/phy_extern_nr_ue.h"
 
 #ifdef SMBV
@@ -139,11 +143,27 @@ static void get_options(configmodule_interface_t *cfg)
   int miab_mt_cfg = 0;
   int iab_allow_nas_cfg = 0;
   char *iab_ipc_uds_cfg = NULL;
+  int ipsec_enabled_cfg = 0;
+  char *ipsec_backend_cfg = NULL;
+  char *ipsec_psk_hex_cfg = NULL;
+  char *ipsec_cu_cp_addr_cfg = NULL;
+  char *ipsec_cu_up_addr_cfg = NULL;
+  uint32_t ipsec_spi_base_cfg = NR_BAP_IPSEC_DEFAULT_SPI_BASE;
+  int iab_rt_prio_cfg = 0;
+  int iab_cpu_core_cfg = -1;
   paramdef_t libcfg_iab_params[] = {
       {"iab_mt", NULL, PARAMFLAG_BOOL, .iptr = &iab_mt_cfg, .defintval = 0, TYPE_INT, 0},
       {"miab_mt", NULL, PARAMFLAG_BOOL, .iptr = &miab_mt_cfg, .defintval = 0, TYPE_INT, 0},
       {"iab_allow_nas_pdu_session", NULL, PARAMFLAG_BOOL, .iptr = &iab_allow_nas_cfg, .defintval = 0, TYPE_INT, 0},
       {"iab_ipc_uds_path", NULL, 0, .strptr = &iab_ipc_uds_cfg, .defstrval = NULL, TYPE_STRING, 0},
+      {"ipsec_enabled", NULL, PARAMFLAG_BOOL, .iptr = &ipsec_enabled_cfg, .defintval = 0, TYPE_INT, 0},
+      {"ipsec_backend", NULL, 0, .strptr = &ipsec_backend_cfg, .defstrval = NULL, TYPE_STRING, 0},
+      {"ipsec_psk_hex", NULL, 0, .strptr = &ipsec_psk_hex_cfg, .defstrval = NULL, TYPE_STRING, 0},
+      {"ipsec_cu_cp_addr", NULL, 0, .strptr = &ipsec_cu_cp_addr_cfg, .defstrval = NULL, TYPE_STRING, 0},
+      {"ipsec_cu_up_addr", NULL, 0, .strptr = &ipsec_cu_up_addr_cfg, .defstrval = NULL, TYPE_STRING, 0},
+      {"ipsec_spi_base", NULL, 0, .uptr = &ipsec_spi_base_cfg, .defuintval = NR_BAP_IPSEC_DEFAULT_SPI_BASE, TYPE_UINT, 0},
+      {"iab_rt_priority", NULL, 0, .iptr = &iab_rt_prio_cfg, .defintval = 0, TYPE_INT, 0},
+      {"iab_cpu_core", NULL, 0, .iptr = &iab_cpu_core_cfg, .defintval = -1, TYPE_INT, 0},
   };
   config_get(cfg, libcfg_iab_params, sizeofArray(libcfg_iab_params), NULL);
 
@@ -159,6 +179,29 @@ static void get_options(configmodule_interface_t *cfg)
     } else if (nrUE_params.iab_mt_mode) {
       nrUE_params.iab_ipc_uds_path = strdup("/run/iab-ipc/iab_ctrl.sock");
     }
+  }
+  nrUE_params.ipsec_enabled = (nrUE_params.ipsec_enabled || ipsec_enabled_cfg) ? 1 : 0;
+  if (nrUE_params.ipsec_backend == NULL) {
+    nrUE_params.ipsec_backend = ipsec_backend_cfg ? ipsec_backend_cfg : strdup("xfrm");
+  }
+  if (nrUE_params.ipsec_psk_hex == NULL && ipsec_psk_hex_cfg != NULL) {
+    nrUE_params.ipsec_psk_hex = ipsec_psk_hex_cfg;
+  }
+  if (nrUE_params.ipsec_cu_cp_addr == NULL && ipsec_cu_cp_addr_cfg != NULL) {
+    nrUE_params.ipsec_cu_cp_addr = ipsec_cu_cp_addr_cfg;
+  }
+  if (nrUE_params.ipsec_cu_up_addr == NULL && ipsec_cu_up_addr_cfg != NULL) {
+    nrUE_params.ipsec_cu_up_addr = ipsec_cu_up_addr_cfg;
+  }
+  if (nrUE_params.ipsec_spi_base == NR_BAP_IPSEC_DEFAULT_SPI_BASE && ipsec_spi_base_cfg != 0u
+      && ipsec_spi_base_cfg != NR_BAP_IPSEC_DEFAULT_SPI_BASE) {
+    nrUE_params.ipsec_spi_base = ipsec_spi_base_cfg;
+  }
+  if (nrUE_params.iab_rt_priority == 0 && iab_rt_prio_cfg > 0) {
+    nrUE_params.iab_rt_priority = iab_rt_prio_cfg;
+  }
+  if (nrUE_params.iab_cpu_core < 0 && iab_cpu_core_cfg >= 0) {
+    nrUE_params.iab_cpu_core = iab_cpu_core_cfg;
   }
 }
 
@@ -320,11 +363,30 @@ int main(int argc, char **argv)
              get_nrUE_params()->rbconfig_file,
              get_nrUE_params()->ue_capability_rx2tx,
              nrue_get_ru(0)->cell[0].numerology);
+  nr_bap_ipc_set_rt_params(get_nrUE_params()->iab_rt_priority, get_nrUE_params()->iab_cpu_core);
+  nr_bap_tun_set_rt_params(get_nrUE_params()->iab_rt_priority, get_nrUE_params()->iab_cpu_core);
+  nr_bap_ipsec_config_t ipsec_cfg = {0};
+  ipsec_cfg.enabled = (get_nrUE_params()->ipsec_enabled != 0);
+  snprintf(ipsec_cfg.backend,
+           sizeof(ipsec_cfg.backend),
+           "%s",
+           get_nrUE_params()->ipsec_backend ? get_nrUE_params()->ipsec_backend : "xfrm");
+  if (get_nrUE_params()->ipsec_psk_hex) {
+    snprintf(ipsec_cfg.psk_hex, sizeof(ipsec_cfg.psk_hex), "%s", get_nrUE_params()->ipsec_psk_hex);
+  }
+  if (get_nrUE_params()->ipsec_cu_cp_addr) {
+    snprintf(ipsec_cfg.cu_cp_addr, sizeof(ipsec_cfg.cu_cp_addr), "%s", get_nrUE_params()->ipsec_cu_cp_addr);
+  }
+  if (get_nrUE_params()->ipsec_cu_up_addr) {
+    snprintf(ipsec_cfg.cu_up_addr, sizeof(ipsec_cfg.cu_up_addr), "%s", get_nrUE_params()->ipsec_cu_up_addr);
+  }
+  ipsec_cfg.spi_base = get_nrUE_params()->ipsec_spi_base;
   for (int inst = 0; inst < NB_UE_INST; inst++) {
     nr_rrc_set_iab_mt_mode(inst,
                            get_nrUE_params()->iab_mt_mode != 0,
                            get_nrUE_params()->miab_mt_mode != 0,
                            get_nrUE_params()->iab_allow_nas_pdu_session != 0);
+    nr_rrc_set_iab_ipsec_config(inst, &ipsec_cfg);
     nr_rrc_set_iab_ipc_uds_path(inst, get_nrUE_params()->iab_ipc_uds_path);
   }
 

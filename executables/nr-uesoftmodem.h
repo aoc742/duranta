@@ -42,6 +42,14 @@ extern uint16_t ue_id_g;
 #define  CONFIG_HLP_MIAB_MT               "Enable 3GPP Rel-18 Mobile IAB-MT mode (implies --iab-mt, default 0)\n"
 #define  CONFIG_HLP_IAB_ALLOW_NAS_PDU     "Allow NAS PDU Session Establishment and oaitun_ue1 in IAB-MT mode (default 0)\n"
 #define  CONFIG_HLP_IAB_IPC_UDS           "Unix domain control socket path for colocated IAB-MT <-> IAB-DU IPC (default /run/iab-ipc/iab_ctrl.sock when --iab-mt enabled)\n"
+#define  CONFIG_HLP_IAB_IPSEC_ENABLED     "Enable NDS/IP IPsec ESP tunnel protection for F1-C/F1-U over BAP (default 0)\n"
+#define  CONFIG_HLP_IAB_IPSEC_BACKEND     "IPsec backend: \"xfrm\" (Linux NETLINK_XFRM) or \"strongswan\" (default \"xfrm\")\n"
+#define  CONFIG_HLP_IAB_IPSEC_PSK         "64-hex-character (256-bit) preshared master key for IAB-MT IPsec KDF\n"
+#define  CONFIG_HLP_IAB_IPSEC_CUCP        "CU-CP outer/F1-C IPv4 address for IAB-MT IPsec SA/SPD\n"
+#define  CONFIG_HLP_IAB_IPSEC_CUUP        "CU-UP outer/F1-U IPv4 address for IAB-MT IPsec SA/SPD\n"
+#define  CONFIG_HLP_IAB_IPSEC_SPI_BASE    "Base SPI value for deterministic F1-C/F1-U IPsec SA derivation (default 0x10000)\n"
+#define  CONFIG_HLP_IAB_RT_PRIO           "Real-time SCHED_FIFO priority (0=disabled, 1..99) for IAB BAP/IPC/TUN threads (default 0)\n"
+#define  CONFIG_HLP_IAB_CPU_CORE          "CPU core affinity (-1=unpinned) for IAB BAP/IPC/TUN threads (default -1)\n"
 
 /***************************************************************************************************************************************/
 /* command line options definitions, CMDLINE_XXXX_DESC macros are used to initialize paramdef_t arrays which are then used as argument
@@ -102,6 +110,14 @@ extern uint16_t ue_id_g;
   {"miab-mt",                      CONFIG_HLP_MIAB_MT,         PARAMFLAG_BOOL,  .iptr=&nrUE_params.miab_mt_mode,            .defintval=0,      TYPE_INT,      0}, \
   {"iab-allow-nas-pdu-session",    CONFIG_HLP_IAB_ALLOW_NAS_PDU, PARAMFLAG_BOOL, .iptr=&nrUE_params.iab_allow_nas_pdu_session, .defintval=0,   TYPE_INT,      0}, \
   {"iab-ipc-uds",                  CONFIG_HLP_IAB_IPC_UDS,     0,               .strptr=&nrUE_params.iab_ipc_uds_path,        .defstrval=NULL,   TYPE_STRING,   0}, \
+  {"iab-ipsec-enabled",            CONFIG_HLP_IAB_IPSEC_ENABLED, PARAMFLAG_BOOL, .iptr=&nrUE_params.ipsec_enabled,          .defintval=0,      TYPE_INT,      0}, \
+  {"iab-ipsec-backend",            CONFIG_HLP_IAB_IPSEC_BACKEND, 0,              .strptr=&nrUE_params.ipsec_backend,          .defstrval=NULL,   TYPE_STRING,   0}, \
+  {"iab-ipsec-psk",                CONFIG_HLP_IAB_IPSEC_PSK,     0,              .strptr=&nrUE_params.ipsec_psk_hex,          .defstrval=NULL,   TYPE_STRING,   0}, \
+  {"iab-ipsec-cucp-addr",          CONFIG_HLP_IAB_IPSEC_CUCP,    0,              .strptr=&nrUE_params.ipsec_cu_cp_addr,       .defstrval=NULL,   TYPE_STRING,   0}, \
+  {"iab-ipsec-cuup-addr",          CONFIG_HLP_IAB_IPSEC_CUUP,    0,              .strptr=&nrUE_params.ipsec_cu_up_addr,       .defstrval=NULL,   TYPE_STRING,   0}, \
+  {"iab-ipsec-spi-base",           CONFIG_HLP_IAB_IPSEC_SPI_BASE,0,              .uptr=&nrUE_params.ipsec_spi_base,         .defuintval=0x10000, TYPE_UINT,   0}, \
+  {"iab-rt-prio",                  CONFIG_HLP_IAB_RT_PRIO,       0,              .iptr=&nrUE_params.iab_rt_priority,        .defintval=0,      TYPE_INT,      0}, \
+  {"iab-cpu-core",                 CONFIG_HLP_IAB_CPU_CORE,      0,              .iptr=&nrUE_params.iab_cpu_core,           .defintval=-1,     TYPE_INT,      0}, \
 }
 // clang-format on
 
@@ -155,6 +171,14 @@ typedef struct {
   int miab_mt_mode;
   int iab_allow_nas_pdu_session;
   char *iab_ipc_uds_path;
+  int ipsec_enabled;
+  char *ipsec_backend;
+  char *ipsec_psk_hex;
+  char *ipsec_cu_cp_addr;
+  char *ipsec_cu_up_addr;
+  uint32_t ipsec_spi_base;
+  int iab_rt_priority;
+  int iab_cpu_core;
 } nrUE_params_t;
 extern uint64_t get_nrUE_optmask(void);
 extern uint64_t set_nrUE_optmask(uint64_t bitmask);
