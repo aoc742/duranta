@@ -161,6 +161,29 @@ int nr_mac_unpack_timing_delta_ce(const uint8_t *in, size_t len, uint16_t *out_t
   return 2;
 }
 
+int nr_mac_pack_case7_ta_offset_ce(uint8_t out[2], uint16_t t_offset_2)
+{
+  if (!out || t_offset_2 > 1199u) {
+    return -1;
+  }
+  out[0] = (uint8_t)((t_offset_2 >> 3) & 0xFFu);
+  out[1] = (uint8_t)((t_offset_2 & 0x07u) << 5);
+  return 2;
+}
+
+int nr_mac_unpack_case7_ta_offset_ce(const uint8_t *in, size_t len, uint16_t *out_t_offset_2)
+{
+  if (!in || !out_t_offset_2 || len < 2u) {
+    return -1;
+  }
+  const uint16_t t_offset_2 = (uint16_t)(((uint16_t)in[0] << 3) | ((in[1] >> 5) & 0x07u));
+  if (t_offset_2 > 1199u) {
+    return -1;
+  }
+  *out_t_offset_2 = t_offset_2;
+  return 2;
+}
+
 int nr_mac_pack_guard_symbols_ce(uint8_t out[4], uint8_t serving_cell_id, uint8_t scs, const uint8_t nmb_gs[8])
 {
   if (!out || !nmb_gs || serving_cell_id > 31u || scs > 3u) {

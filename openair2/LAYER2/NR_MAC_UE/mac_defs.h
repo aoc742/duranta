@@ -945,14 +945,23 @@ typedef struct NR_UE_MAC_INST_s {
     uint32_t uplink_frequency;
   } ho_source;
 
-  /* IAB-MT MAC CE state (TS 38.321 §6.1.3.25 / §6.1.3.29) */
+  /* IAB-MT MAC CE state (TS 38.321 §6.1.3.25 / §6.1.3.29 / §6.1.3.38) */
   uint16_t iab_t_delta_slots;
   bool iab_t_delta_valid;
+  uint16_t iab_case7_t_offset_2;
+  bool iab_case7_t_offset_2_valid;
+  int64_t iab_cumul_n_ta_tc;
+  uint64_t iab_last_ta_ns;
+  uint16_t iab_last_rx_sfn;
+  uint16_t iab_last_rx_slot;
   nr_mac_iab_guard_symbols_ce_t iab_provided_guard_symbols;
   bool iab_provided_guard_symbols_valid;
   void (*iab_timing_delta_cb)(module_id_t ue_id, uint16_t t_delta, void *ctx);
   void (*iab_provided_guard_symbols_cb)(module_id_t ue_id, const nr_mac_iab_guard_symbols_ce_t *gs, void *ctx);
   void *iab_ce_cb_ctx;
+  void (*iab_ta_update_cb)(module_id_t ue_id, uint64_t ta_ns, uint16_t sfn, uint16_t slot, void *ctx);
+  void (*iab_case7_ta_offset_cb)(module_id_t ue_id, uint16_t t_offset_2, void *ctx);
+  void *iab_timing_cb_ctx;
 
   /* IAB-MT DCI Format 2_5 (AI-RNTI) & H/S/NA TDD state (TS 38.212 §7.3.1.3.6, TS 38.213 §14) */
 #define NR_UE_IAB_MAX_AI_COMBS 64

@@ -3481,3 +3481,32 @@ void nr_rrc_mac_set_iab_callbacks(
   ret = pthread_mutex_unlock(&mac->if_mutex);
   AssertFatal(!ret, "mutex failed %d\n", ret);
 }
+
+void nr_rrc_mac_set_iab_timing_callbacks(
+    module_id_t module_id,
+    void (*ta_update_cb)(module_id_t ue_id, uint64_t ta_ns, uint16_t sfn, uint16_t slot, void *ctx),
+    void (*case7_ta_offset_cb)(module_id_t ue_id, uint16_t t_offset_2, void *ctx),
+    void *ctx)
+{
+  NR_UE_MAC_INST_t *mac = get_mac_inst(module_id);
+  if (!mac)
+    return;
+  int ret = pthread_mutex_lock(&mac->if_mutex);
+  AssertFatal(!ret, "mutex failed %d\n", ret);
+  mac->iab_ta_update_cb = ta_update_cb;
+  mac->iab_case7_ta_offset_cb = case7_ta_offset_cb;
+  mac->iab_timing_cb_ctx = ctx;
+  ret = pthread_mutex_unlock(&mac->if_mutex);
+  AssertFatal(!ret, "mutex failed %d\n", ret);
+}
+
+void nr_mac_iab_get_last_rx_sfn_slot(module_id_t module_id, uint16_t *out_sfn, uint16_t *out_slot)
+{
+  NR_UE_MAC_INST_t *mac = get_mac_inst(module_id);
+  if (!mac)
+    return;
+  if (out_sfn)
+    *out_sfn = mac->iab_last_rx_sfn;
+  if (out_slot)
+    *out_slot = mac->iab_last_rx_slot;
+}

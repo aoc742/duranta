@@ -253,6 +253,12 @@ void nr_rrc_mac_set_iab_callbacks(
                        const void *eff_slots,
                        void *ctx),
     void *ctx);
+void nr_rrc_mac_set_iab_timing_callbacks(
+    module_id_t module_id,
+    void (*ta_update_cb)(module_id_t ue_id, uint64_t ta_ns, uint16_t sfn, uint16_t slot, void *ctx),
+    void (*case7_ta_offset_cb)(module_id_t ue_id, uint16_t t_offset_2, void *ctx),
+    void *ctx);
+void nr_mac_iab_get_last_rx_sfn_slot(module_id_t module_id, uint16_t *out_sfn, uint16_t *out_slot);
 bool nr_extract_dci_2_5(const NR_UE_MAC_INST_t *mac, const uint8_t *dci_pdu, uint8_t dci_size, uint8_t *out_ai_idx);
 int nr_ue_process_dci_2_5(NR_UE_MAC_INST_t *mac, frame_t frame, int slot, uint8_t ai_idx);
 int nr_ue_pack_preemptive_bsr_subpdu(uint8_t *out,

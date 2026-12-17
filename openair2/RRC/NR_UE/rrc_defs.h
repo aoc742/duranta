@@ -45,6 +45,7 @@
 #include "RRC/NR_UE/nr_mac_rrc_types.h"
 #include "LAYER2/nr_bap/nr_bap_entity.h"
 #include "LAYER2/nr_bap/nr_bap_ipc.h"
+#include "LAYER2/nr_bap/nr_bap_ipsec.h"
 #include "LAYER2/nr_bap/nr_bap_tun.h"
 
 #define NB_CNX_UE 2//MAX_MANAGED_RG_PER_MOBILE
@@ -141,10 +142,17 @@ typedef struct nr_iab_mt_ctx_s {
   } ai_combs[64];
   iab_ipc_tdd_hsna_cfg_t pending_hsna_cfg;
   iab_ipc_tdd_hsna_cfg_t last_sent_hsna_cfg;
-  uint32_t last_ta_ns;
+  uint64_t last_ta_ns;
   uint16_t last_sfn;
-  uint8_t last_slot;
+  uint16_t last_slot;
   uint16_t last_t_delta_slots;
+  int64_t last_t_delta_ns;
+  int64_t last_t_offset_2_ns;
+  bool has_ta_update;
+  bool has_t_delta;
+  bool has_t_offset_2;
+  nr_bap_ipsec_config_t ipsec_cfg;
+  nr_bap_ipsec_state_t ipsec_state;
   char ipc_uds_path[IAB_IPC_UDS_PATH_MAX];
   nr_iab_bh_ch_map_t bh_ch_map[NR_RRC_MAX_BH_RLC_CH];
   nr_iab_resource_cfg_entry_t iab_resources[NR_RRC_MAX_IAB_RESOURCE_CFGS];
@@ -152,6 +160,8 @@ typedef struct nr_iab_mt_ctx_s {
 } nr_iab_mt_ctx_t;
 
 void nr_rrc_set_iab_ipc_uds_path(instance_t instance, const char *uds_path);
+void nr_rrc_set_iab_ipsec_config(instance_t instance, const nr_bap_ipsec_config_t *cfg);
+int64_t nr_rrc_iab_compute_du_tx_delta_ns(const nr_iab_mt_ctx_t *ctx);
 typedef struct OAI_NR_UECapability_s {
   uint8_t sdu[MAX_UE_NR_CAPABILITY_SIZE];
   uint16_t sdu_size;

@@ -3287,6 +3287,50 @@ nfapi_nr_ue_csi_payload_t nr_get_csi_payload(NR_UE_MAC_INST_t *mac,
   return csi;
 }
 
+static void iab_update_cumul_ta(NR_UE_MAC_INST_t *mac, int ta, ta_type_t type, int frame, int slot)
+{
+  if (!mac || type == no_ta)
+    return;
+  int mu = mac->current_UL_BWP ? mac->current_UL_BWP->scs : mac->numerology;
+  if (mu < 0)
+    mu = 0;
+  if (mu > 4)
+    mu = 4;
+  const int64_t step_tc = (16LL * 64LL) >> mu;
+  if (type == rar_ta) {
+    mac->iab_cumul_n_ta_tc = (int64_t)ta * step_tc;
+  } else if (type == adjustment_ta) {
+    mac->iab_cumul_n_ta_tc += (int64_t)(ta - 31) * step_tc;
+    if (mac->iab_cumul_n_ta_tc < 0)
+      mac->iab_cumul_n_ta_tc = 0;
+  }
+
+  int64_t n_ta_offset_tc = mac->phy_config.config_req.cell_config.N_TA_offset;
+  if (n_ta_offset_tc < 0) {
+    const frame_type_t ft = (mac->phy_config.config_req.cell_config.frame_duplex_type == TDD
+                             || get_frame_type(mac->nr_band, mac->numerology) == TDD)
+                                ? TDD
+                                : FDD;
+    if (ft == TDD) {
+      n_ta_offset_tc = (mac->frequency_range == FR2) ? 13792LL : 25600LL;
+    } else {
+      n_ta_offset_tc = 0LL;
+    }
+  }
+
+  const int64_t total_tc = mac->iab_cumul_n_ta_tc + n_ta_offset_tc;
+  const double tc_ns = 1e9 / 1966080000.0;
+  const uint64_t ta_ns = (total_tc > 0) ? (uint64_t)llround((double)total_tc * tc_ns) : 0ULL;
+  mac->iab_last_ta_ns = ta_ns;
+  mac->iab_last_rx_sfn = (uint16_t)(frame & 0x3FF);
+  mac->iab_last_rx_slot = (uint16_t)slot;
+
+  if (mac->iab_ta_update_cb) {
+    void *ctx = mac->iab_timing_cb_ctx ? mac->iab_timing_cb_ctx : mac->iab_ce_cb_ctx;
+    mac->iab_ta_update_cb(mac->ue_id, ta_ns, mac->iab_last_rx_sfn, mac->iab_last_rx_slot, ctx);
+  }
+}
+
 static void set_time_alignment(NR_UE_MAC_INST_t *mac, int ta, ta_type_t type, int frame, int slot)
 {
   NR_UL_TIME_ALIGNMENT_t *ul_time_alignment = &mac->ul_time_alignment;
@@ -3298,6 +3342,7 @@ static void set_time_alignment(NR_UE_MAC_INST_t *mac, int ta, ta_type_t type, in
   ul_time_alignment->slot = (slot + ntn_ue_koffset) % n_slots_frame;
   // start or restart the timeAlignmentTimer associated with the indicated TAG
   nr_timer_start(&mac->time_alignment_timer);
+  iab_update_cumul_ta(mac, ta, type, frame, slot);
 }
 
 static void handle_rar_reception(NR_UE_MAC_INST_t *mac, NR_MAC_RAR *rar, frame_t frame, int slot)
@@ -4527,9 +4572,40 @@ static void nr_ue_process_mac_pdu(NR_UE_MAC_INST_t *mac, nr_downlink_indication_
             }
             mac->iab_t_delta_slots = t_delta;
             mac->iab_t_delta_valid = true;
+            mac->iab_last_rx_sfn = (uint16_t)(frameP & 0x3FF);
+            mac->iab_last_rx_slot = (uint16_t)slot;
             if (mac->iab_timing_delta_cb)
               mac->iab_timing_delta_cb(mac->ue_id, t_delta, mac->iab_ce_cb_ctx);
             LOG_D(NR_MAC, "[UE %d][%d.%d] Received Timing Delta MAC CE T_delta=%u\n", mac->ue_id, frameP, slot, t_delta);
+            break;
+          }
+          case DL_SCH_ELCID_CASE7_TA_OFFSET: {
+            mac_subheader_len = 2;
+            mac_len = 2;
+            uint16_t t_offset_2 = 0;
+            if (pdu_len < mac_subheader_len + mac_len
+                || nr_mac_unpack_case7_ta_offset_ce(pduP + mac_subheader_len,
+                                                    (size_t)(pdu_len - mac_subheader_len),
+                                                    &t_offset_2)
+                       < 0) {
+              LOG_E(MAC, "Invalid Case-7 TA Offset MAC CE (pdu_len %d)\n", pdu_len);
+              done = 1;
+              continue;
+            }
+            mac->iab_case7_t_offset_2 = t_offset_2;
+            mac->iab_case7_t_offset_2_valid = true;
+            mac->iab_last_rx_sfn = (uint16_t)(frameP & 0x3FF);
+            mac->iab_last_rx_slot = (uint16_t)slot;
+            if (mac->iab_case7_ta_offset_cb) {
+              void *ctx = mac->iab_timing_cb_ctx ? mac->iab_timing_cb_ctx : mac->iab_ce_cb_ctx;
+              mac->iab_case7_ta_offset_cb(mac->ue_id, t_offset_2, ctx);
+            }
+            LOG_D(NR_MAC,
+                  "[UE %d][%d.%d] Received Case-7 TA Offset MAC CE T_offset_2=%u\n",
+                  mac->ue_id,
+                  frameP,
+                  slot,
+                  t_offset_2);
             break;
           }
           case DL_SCH_ELCID_PROVIDED_GUARD_SYMBOLS: {
@@ -4549,6 +4625,8 @@ static void nr_ue_process_mac_pdu(NR_UE_MAC_INST_t *mac, nr_downlink_indication_
             }
             mac->iab_provided_guard_symbols = gs;
             mac->iab_provided_guard_symbols_valid = true;
+            mac->iab_last_rx_sfn = (uint16_t)(frameP & 0x3FF);
+            mac->iab_last_rx_slot = (uint16_t)slot;
             if (mac->iab_provided_guard_symbols_cb)
               mac->iab_provided_guard_symbols_cb(mac->ue_id, &gs, mac->iab_ce_cb_ctx);
             LOG_D(NR_MAC,

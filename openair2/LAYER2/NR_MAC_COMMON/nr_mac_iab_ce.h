@@ -20,6 +20,10 @@ typedef struct {
 } nr_mac_iab_timing_delta_ce_t;
 
 typedef struct {
+  uint16_t t_offset_2; /* 0..1199 */
+} nr_mac_iab_case7_ta_offset_ce_t;
+
+typedef struct {
   uint8_t serving_cell_id; /* 0..31 */
   uint8_t scs;             /* 0..3: 15, 30, 60, 120 kHz */
   uint8_t nmb_gs[8];       /* each 0..4; 5..7 reserved */
@@ -64,6 +68,9 @@ int nr_mac_unpack_elcid1_subheader(const uint8_t *in,
 
 int nr_mac_pack_timing_delta_ce(uint8_t out[2], uint16_t t_delta);
 int nr_mac_unpack_timing_delta_ce(const uint8_t *in, size_t len, uint16_t *out_t_delta);
+
+int nr_mac_pack_case7_ta_offset_ce(uint8_t out[2], uint16_t t_offset_2);
+int nr_mac_unpack_case7_ta_offset_ce(const uint8_t *in, size_t len, uint16_t *out_t_offset_2);
 
 int nr_mac_pack_guard_symbols_ce(uint8_t out[4], uint8_t serving_cell_id, uint8_t scs, const uint8_t nmb_gs[8]);
 int nr_mac_unpack_guard_symbols_ce(const uint8_t *in,

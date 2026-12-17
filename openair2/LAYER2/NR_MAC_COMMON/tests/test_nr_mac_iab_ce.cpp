@@ -158,6 +158,44 @@ TEST(nr_mac_iab_ce, golden_vectors_timing_delta_and_guard_symbols)
     EXPECT_EQ(td, 1199u);
   }
 
+  // 5b. dl_ce_case7_ta_offset (elcid=242 / 0xF2): T_offset,2 = 0 ("22f20000"), 552 ("22f24500"), 1199 ("22f295e0")
+  {
+    struct Case7Vec {
+      uint16_t val;
+      const char *hex;
+    };
+    const Case7Vec vecs[] = {
+        {0u, "22f20000"},
+        {552u, "22f24500"},
+        {1199u, "22f295e0"},
+    };
+    for (const auto &v : vecs) {
+      uint8_t subpdu[4] = {0};
+      ASSERT_EQ(nr_mac_pack_elcid1_fixed_subheader(subpdu, DL_SCH_ELCID_CASE7_TA_OFFSET), 2);
+      ASSERT_EQ(nr_mac_pack_case7_ta_offset_ce(subpdu + 2, v.val), 2);
+      EXPECT_EQ(bytes_to_hex(subpdu, sizeof(subpdu)), v.hex);
+
+      uint8_t elcid = 0;
+      uint16_t hdr_len = 0;
+      ASSERT_EQ(nr_mac_unpack_elcid1_subheader(subpdu, sizeof(subpdu), false, &elcid, nullptr, &hdr_len), 2);
+      EXPECT_EQ(elcid, DL_SCH_ELCID_CASE7_TA_OFFSET);
+      uint16_t toff = 9999u;
+      ASSERT_EQ(nr_mac_unpack_case7_ta_offset_ce(subpdu + hdr_len, sizeof(subpdu) - hdr_len, &toff), 2);
+      EXPECT_EQ(toff, v.val);
+
+      subpdu[3] |= 0x1Fu;
+      ASSERT_EQ(nr_mac_unpack_case7_ta_offset_ce(subpdu + hdr_len, sizeof(subpdu) - hdr_len, &toff), 2);
+      EXPECT_EQ(toff, v.val);
+    }
+    uint8_t out[2] = {0};
+    EXPECT_LT(nr_mac_pack_case7_ta_offset_ce(out, 1200u), 0);
+    EXPECT_LT(nr_mac_pack_case7_ta_offset_ce(nullptr, 0u), 0);
+    const auto bad_c7 = hex_to_bytes("22f2f000");
+    uint16_t toff = 0;
+    EXPECT_LT(nr_mac_unpack_case7_ta_offset_ce(bad_c7.data() + 2, bad_c7.size() - 2, &toff), 0);
+    EXPECT_LT(nr_mac_unpack_case7_ta_offset_ce(bad_c7.data() + 2, 1, &toff), 0);
+  }
+
   // 6. dl_ce_provided_guard_symbols: cell_id=5, scs=1, nmb_gs={1,2,3,4,0,1,2,3} -> "22fe1529c053"
   {
     const uint8_t gs[8] = {1, 2, 3, 4, 0, 1, 2, 3};

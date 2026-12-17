@@ -374,6 +374,7 @@ typedef struct {
 #define DL_SCH_LCID_PADDING                        0x3F
 
 #define DL_SCH_ELCID_DIFFERENTIAL_KOFFSET          0xE6
+#define DL_SCH_ELCID_CASE7_TA_OFFSET               0xF2
 #define DL_SCH_ELCID_PROVIDED_GUARD_SYMBOLS        0xFE
 #define DL_SCH_ELCID_TIMING_DELTA                  0xFF
 
