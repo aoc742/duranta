@@ -1091,6 +1091,106 @@ TEST(NrBapIpc, Phase7TddAndMtUpdateMessagesRoundtrip)
   rmdir(dir);
 }
 
+TEST(NrBapIpcTest, ShmRingLatencyTimestampAndBackwardCompatZeroSkip)
+{
+  TempDir tmp;
+  char uds_path[108];
+  snprintf(uds_path, sizeof(uds_path), "%s/lat.sock", tmp.path);
+
+  MockIpcCtx ctx;
+  ctx.capture_pdus = true;
+  nr_bap_ipc_callbacks_t cbs = {};
+  cbs.on_du_to_mt_pdu = cb_du_to_mt_pdu;
+  cbs.ctx = &ctx;
+
+  nr_bap_ipc_server_t srv;
+  ASSERT_EQ(nr_bap_ipc_start(&srv, uds_path, &cbs), 0);
+  const int cfd = connect_uds_client(uds_path);
+  ASSERT_GE(cfd, 0);
+
+  iab_ipc_mt_ready_t mt_ready = {};
+  mt_ready.bap_address = 0x002;
+  ASSERT_EQ(nr_bap_ipc_publish_mt_ready(&srv, &mt_ready), 0);
+
+  iab_ipc_hdr_t hdr = {};
+  std::vector<uint8_t> payload;
+  int efds[2] = {-1, -1};
+  int nfds = 0;
+  ASSERT_TRUE(recv_seqpacket_with_fds(cfd, &hdr, &payload, efds, &nfds));
+  iab_ipc_mt_ready_t rx_mt = {};
+  memcpy(&rx_mt, payload.data(), sizeof(rx_mt));
+
+  const int shm_fd = shm_open(rx_mt.shm_name, O_RDWR, 0660);
+  ASSERT_GE(shm_fd, 0);
+  auto *shm = static_cast<iab_shm_region_t *>(
+      mmap(nullptr, sizeof(iab_shm_region_t), PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0));
+  ASSERT_NE(shm, MAP_FAILED);
+
+  // 1. MT->DU push stamps hdr_pad[0..7] with non-zero CLOCK_MONOTONIC timestamp
+  uint8_t pdu[32] = {0x80, 0x00, 0x01, 0x55};
+  ASSERT_EQ(nr_bap_ipc_push_mt_to_du(&srv, 0x002u, 0x001u, 1u, 1u, IAB_SHM_FLAG_NONE, pdu, sizeof(pdu)), 0);
+  uint64_t stamped_ns = 0;
+  memcpy(&stamped_ns, shm->mt_to_du.slots[0].hdr_pad, sizeof(stamped_ns));
+  EXPECT_GT(stamped_ns, 0ULL);
+
+  // 2. DU->MT slot with tx_mono_ns == 0 (legacy producer) is delivered without recording latency
+  {
+    const uint64_t w = shm->du_to_mt.write_idx.load(std::memory_order_relaxed);
+    iab_shm_slot_t &slot = shm->du_to_mt.slots[w & (IAB_IPC_SHM_RING_CAP - 1u)];
+    memset(&slot, 0, sizeof(slot));
+    slot.prior_hop_bap = 0x002u;
+    slot.next_hop_bap = 0x001u;
+    slot.ingress_ch = 1u;
+    slot.egress_ch = 2u;
+    slot.pdu_len = sizeof(pdu);
+    slot.flags = IAB_SHM_FLAG_PRE_ROUTED;
+    memcpy(slot.data, pdu, sizeof(pdu));
+    shm->du_to_mt.write_idx.store(w + 1u, std::memory_order_release);
+    const uint64_t one = 1;
+    ASSERT_EQ(write(efds[1], &one, sizeof(one)), static_cast<ssize_t>(sizeof(one)));
+  }
+  {
+    std::unique_lock<std::mutex> lk(ctx.mtx);
+    ASSERT_TRUE(ctx.cv.wait_for(lk, std::chrono::seconds(2), [&] { return ctx.du_to_mt_rx_count.load() == 1u; }));
+  }
+  nr_bap_latency_summary_t sum = {};
+  nr_bap_ipc_get_rx_latency_summary(&srv, &sum);
+  EXPECT_EQ(sum.count, 0u);
+
+  // 3. DU->MT slot with valid tx_mono_ns records sample into ipc_rx_latency_hist
+  {
+    const uint64_t w = shm->du_to_mt.write_idx.load(std::memory_order_relaxed);
+    iab_shm_slot_t &slot = shm->du_to_mt.slots[w & (IAB_IPC_SHM_RING_CAP - 1u)];
+    memset(&slot, 0, sizeof(slot));
+    slot.prior_hop_bap = 0x002u;
+    slot.next_hop_bap = 0x001u;
+    slot.ingress_ch = 1u;
+    slot.egress_ch = 2u;
+    slot.pdu_len = sizeof(pdu);
+    slot.flags = IAB_SHM_FLAG_PRE_ROUTED;
+    const uint64_t ts_ns = nr_bap_mono_ns();
+    memcpy(slot.hdr_pad, &ts_ns, sizeof(ts_ns));
+    memcpy(slot.data, pdu, sizeof(pdu));
+    shm->du_to_mt.write_idx.store(w + 1u, std::memory_order_release);
+    const uint64_t one = 1;
+    ASSERT_EQ(write(efds[1], &one, sizeof(one)), static_cast<ssize_t>(sizeof(one)));
+  }
+  {
+    std::unique_lock<std::mutex> lk(ctx.mtx);
+    ASSERT_TRUE(ctx.cv.wait_for(lk, std::chrono::seconds(2), [&] { return ctx.du_to_mt_rx_count.load() == 2u; }));
+  }
+  nr_bap_ipc_get_rx_latency_summary(&srv, &sum);
+  EXPECT_EQ(sum.count, 1u);
+  EXPECT_LT(sum.p99_us, 10000.0);
+
+  munmap(shm, sizeof(iab_shm_region_t));
+  close(shm_fd);
+  close(efds[0]);
+  close(efds[1]);
+  close(cfd);
+  nr_bap_ipc_stop(&srv);
+}
+
 } // namespace
 
 int main(int argc, char **argv)

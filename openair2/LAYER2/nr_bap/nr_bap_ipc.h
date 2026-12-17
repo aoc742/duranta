@@ -25,6 +25,7 @@ extern "C++" {
 #endif
 
 #include <pthread.h>
+#include "nr_bap_types.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -237,7 +238,12 @@ typedef struct nr_bap_ipc_server {
   bool rx_thread_started;
   IAB_IPC_ATOMIC(int) running;
   IAB_IPC_ATOMIC(bool) client_connected;
+  nr_bap_latency_hist_t ipc_rx_latency_hist;
 } nr_bap_ipc_server_t;
+
+void nr_bap_ipc_set_rt_params(int rt_priority, int cpu_core);
+void nr_bap_tun_set_rt_params(int rt_priority, int cpu_core);
+void nr_bap_ipc_get_rx_latency_summary(const nr_bap_ipc_server_t *srv, nr_bap_latency_summary_t *out_summary);
 
 int nr_bap_ipc_start(nr_bap_ipc_server_t *srv, const char *uds_path, const nr_bap_ipc_callbacks_t *cbs);
 void nr_bap_ipc_stop(nr_bap_ipc_server_t *srv);

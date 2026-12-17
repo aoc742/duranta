@@ -2,7 +2,9 @@
  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
  */
 
+#define _GNU_SOURCE
 #include "nr_bap_tun.h"
+#include "nr_bap_ipc.h"
 #include "common/utils/LOG/log.h"
 #include "common/utils/tuntap_if.h"
 
@@ -11,10 +13,62 @@
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <poll.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+static _Atomic(int) g_iab_tun_rt_prio = 0;
+static _Atomic(int) g_iab_tun_cpu_core = -1;
+static _Atomic(bool) g_iab_tun_sched_warned = false;
+static _Atomic(bool) g_iab_tun_aff_warned = false;
+
+void nr_bap_tun_set_rt_params(int rt_priority, int cpu_core)
+{
+  if (rt_priority < 0) {
+    rt_priority = 0;
+  } else if (rt_priority > 99) {
+    rt_priority = 99;
+  }
+  atomic_store_explicit(&g_iab_tun_rt_prio, rt_priority, memory_order_release);
+  atomic_store_explicit(&g_iab_tun_cpu_core, cpu_core, memory_order_release);
+}
+
+static void apply_tun_rt_attrs(void)
+{
+  const int prio = atomic_load_explicit(&g_iab_tun_rt_prio, memory_order_acquire);
+  const int core = atomic_load_explicit(&g_iab_tun_cpu_core, memory_order_acquire);
+  if (prio > 0) {
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = prio;
+    const int rc = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+    if (rc != 0 && !atomic_exchange_explicit(&g_iab_tun_sched_warned, true, memory_order_acq_rel)) {
+      if (g_log != NULL) {
+        LOG_W(BAP,
+              "IAB RT: SCHED_FIFO prio=%d for iab_tun_reader degraded to SCHED_OTHER (%s)\n",
+              prio,
+              strerror(rc));
+      }
+    }
+  }
+  if (core >= 0 && core < CPU_SETSIZE) {
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    CPU_SET((size_t)core, &cs);
+    const int rc = pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+    if (rc != 0 && !atomic_exchange_explicit(&g_iab_tun_aff_warned, true, memory_order_acq_rel)) {
+      if (g_log != NULL) {
+        LOG_W(BAP,
+              "IAB RT: CPU affinity core=%d for iab_tun_reader failed (%s), leaving unpinned\n",
+              core,
+              strerror(rc));
+      }
+    }
+  }
+}
 
 static bool is_valid_ip_packet(const uint8_t *pkt, size_t len)
 {
@@ -68,6 +122,7 @@ int nr_bap_tun_deliver_rx(nr_bap_tun_t *tun, const uint8_t *sdu, size_t sdu_len)
 static void *bap_tun_reader_main(void *arg)
 {
   nr_bap_tun_t *tun = (nr_bap_tun_t *)arg;
+  apply_tun_rt_attrs();
   uint8_t pkt_buf[NR_BAP_MAX_PDU_BUF];
 
   while (__atomic_load_n(&tun->running, __ATOMIC_ACQUIRE) != 0) {

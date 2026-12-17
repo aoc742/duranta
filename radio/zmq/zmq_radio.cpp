@@ -41,6 +41,7 @@
 #include <zmq.h>
 #include "zmq_imported.h"
 #include "zmq_simd.h"
+#include "openair1/PHY/NR_UE_TRANSPORT/nr_ue_rf_blanking.h"
 
 #define ZMQ_SECTION "zmq"
 #define ZMQ_TX_CHANNELS "tx_channels"
@@ -64,6 +65,7 @@ struct zmq_state_t {
   std::atomic<bool> poll_thread_running;
   bool stopped = false;
   double sample_rate;
+  nr_ue_rf_blanking_state_t rf_blanking;
 };
 
 static void tx_poll_thread(zmq_tx_channel *chan, size_t i, std::atomic<bool> *poll_thread_running)
@@ -175,6 +177,7 @@ static int zmq_write(openair0_device_t *device, openair0_timestamp_t timestamp, 
               cc,
               (int)s->tx_stream.channels_.size());
 
+  nr_ue_rf_blanking_note_tx(&s->rf_blanking, (uint64_t)timestamp, nsamps);
   s->tx_stream.transmit((c16_t **)buff, nsamps, timestamp);
 
   return nsamps;
@@ -190,6 +193,7 @@ static int zmq_read(openair0_device_t *device, openair0_timestamp_t *ptimestamp,
   uint64_t timestamp;
   s->rx_stream.receive((c16_t **)samplesVoid, nsamps, &timestamp);
   *ptimestamp = timestamp;
+  (void)nr_ue_rf_blanking_on_rx(&s->rf_blanking, timestamp, samplesVoid, nbAnt, nsamps);
   return nsamps;
 }
 
@@ -205,6 +209,15 @@ static void zmq_end(openair0_device_t *device)
 {
   zmq_state_t *s = static_cast<zmq_state_t *>(device->priv);
   if (s) {
+    const uint64_t blanked = nr_rf_atomic_load(&s->rf_blanking.rx_blanked_calls);
+    if (blanked > 0) {
+      LOG_I(HW,
+            "[ZMQ] RF blanking telemetry: tx_calls=%llu rx_calls=%llu blanked_calls=%llu blanked_samples=%llu\n",
+            (unsigned long long)nr_rf_atomic_load(&s->rf_blanking.tx_calls),
+            (unsigned long long)nr_rf_atomic_load(&s->rf_blanking.rx_calls),
+            (unsigned long long)blanked,
+            (unsigned long long)nr_rf_atomic_load(&s->rf_blanking.rx_blanked_samples));
+    }
     if (s->poll_thread_running) {
       s->poll_thread_running = false;
       for (auto &t : s->tx_poll_threads) {
@@ -300,6 +313,7 @@ static int zmq_write_init(openair0_device_t *device)
 extern "C" __attribute__((__visibility__("default"))) int device_init(openair0_device_t *device, openair0_config_t *openair0_cfg)
 {
   auto *zmq_state = new zmq_state_t();
+  nr_ue_rf_blanking_init(&zmq_state->rf_blanking, false, 0);
   zmq_state->context = zmq_ctx_new();
   AssertFatal(zmq_state->context != NULL, "zmq_ctx_new failed");
 

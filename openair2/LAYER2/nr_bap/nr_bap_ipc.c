@@ -2,12 +2,14 @@
  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
  */
 
+#define _GNU_SOURCE
 #include "nr_bap_ipc.h"
 #include "common/utils/LOG/log.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +22,58 @@
 #include <unistd.h>
 
 static IAB_IPC_ATOMIC(uint32_t) g_iab_shm_seq = 0;
+static IAB_IPC_ATOMIC(int) g_iab_ipc_rt_prio = 0;
+static IAB_IPC_ATOMIC(int) g_iab_ipc_cpu_core = -1;
+static IAB_IPC_ATOMIC(bool) g_iab_ipc_sched_warned = false;
+static IAB_IPC_ATOMIC(bool) g_iab_ipc_aff_warned = false;
+
+void nr_bap_ipc_set_rt_params(int rt_priority, int cpu_core)
+{
+  if (rt_priority < 0) {
+    rt_priority = 0;
+  } else if (rt_priority > 99) {
+    rt_priority = 99;
+  }
+  atomic_store_explicit(&g_iab_ipc_rt_prio, rt_priority, memory_order_release);
+  atomic_store_explicit(&g_iab_ipc_cpu_core, cpu_core, memory_order_release);
+}
+
+static void apply_ipc_rt_attrs(const char *role_name)
+{
+  const int prio = atomic_load_explicit(&g_iab_ipc_rt_prio, memory_order_acquire);
+  const int core = atomic_load_explicit(&g_iab_ipc_cpu_core, memory_order_acquire);
+
+  if (prio > 0) {
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = prio;
+    const int rc = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+    if (rc != 0 && !atomic_exchange_explicit(&g_iab_ipc_sched_warned, true, memory_order_acq_rel)) {
+      if (g_log != NULL) {
+        LOG_W(BAP,
+              "IAB RT: SCHED_FIFO prio=%d for %s degraded to SCHED_OTHER (%s)\n",
+              prio,
+              role_name,
+              strerror(rc));
+      }
+    }
+  }
+  if (core >= 0 && core < CPU_SETSIZE) {
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    CPU_SET((size_t)core, &cs);
+    const int rc = pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+    if (rc != 0 && !atomic_exchange_explicit(&g_iab_ipc_aff_warned, true, memory_order_acq_rel)) {
+      if (g_log != NULL) {
+        LOG_W(BAP,
+              "IAB RT: CPU affinity core=%d for %s failed (%s), leaving unpinned\n",
+              core,
+              role_name,
+              strerror(rc));
+      }
+    }
+  }
+}
 
 static int mkdir_parent_recursive(const char *file_path)
 {
@@ -201,6 +255,7 @@ static void dispatch_ctrl_msg(nr_bap_ipc_server_t *srv, const uint8_t *buf, size
 static void *ipc_ctrl_thread_main(void *arg)
 {
   nr_bap_ipc_server_t *srv = (nr_bap_ipc_server_t *)arg;
+  apply_ipc_rt_attrs("iab_ipc_ctrl");
   uint8_t rx_buf[sizeof(iab_ipc_hdr_t) + 2048u];
 
   while (atomic_load_explicit(&srv->running, memory_order_acquire) != 0) {
@@ -321,6 +376,7 @@ static void *ipc_ctrl_thread_main(void *arg)
 static void *ipc_rx_thread_main(void *arg)
 {
   nr_bap_ipc_server_t *srv = (nr_bap_ipc_server_t *)arg;
+  apply_ipc_rt_attrs("iab_ipc_rx");
   iab_shm_spsc_ring_t *ring = &srv->shm->du_to_mt;
   uint8_t local_pdu[IAB_IPC_MAX_PDU_BYTES];
 
@@ -343,6 +399,14 @@ static void *ipc_rx_thread_main(void *arg)
       const uint16_t egress_ch = slot->egress_ch;
       const uint16_t pdu_len = slot->pdu_len;
       const uint16_t flags = slot->flags;
+      uint64_t tx_mono_ns = 0;
+      memcpy(&tx_mono_ns, slot->hdr_pad, sizeof(tx_mono_ns));
+      if (tx_mono_ns != 0ULL) {
+        const uint64_t now_ns = nr_bap_mono_ns();
+        if (now_ns >= tx_mono_ns) {
+          nr_bap_latency_hist_record(&srv->ipc_rx_latency_hist, now_ns - tx_mono_ns);
+        }
+      }
       const bool valid_len = (pdu_len > 0u && pdu_len <= IAB_IPC_MAX_PDU_BYTES);
       if (valid_len) {
         memcpy(local_pdu, slot->data, pdu_len);
@@ -605,6 +669,7 @@ int nr_bap_ipc_start(nr_bap_ipc_server_t *srv, const char *uds_path, const nr_ba
   }
 
   atomic_store_explicit(&srv->running, 1, memory_order_release);
+  nr_bap_latency_hist_reset(&srv->ipc_rx_latency_hist);
   srv->initialized = true;
 
   if (pthread_create(&srv->ctrl_thread, NULL, ipc_ctrl_thread_main, srv) != 0) {
@@ -654,7 +719,26 @@ void nr_bap_ipc_stop(nr_bap_ipc_server_t *srv)
     srv->rx_thread_started = false;
   }
 
+  nr_bap_latency_summary_t sum;
+  nr_bap_latency_hist_summarize(&srv->ipc_rx_latency_hist, &sum);
+  if (sum.count > 0 && g_log != NULL) {
+    LOG_I(BAP,
+          "IAB IPC du_to_mt ring latency summary: count=%llu p50=%.1f us p99=%.1f us max=%.1f us\n",
+          (unsigned long long)sum.count,
+          sum.p50_us,
+          sum.p99_us,
+          (double)sum.max_ns / 1000.0);
+  }
+
   cleanup_partial_server(srv);
+}
+
+void nr_bap_ipc_get_rx_latency_summary(const nr_bap_ipc_server_t *srv, nr_bap_latency_summary_t *out_summary)
+{
+  if (srv == NULL || out_summary == NULL) {
+    return;
+  }
+  nr_bap_latency_hist_summarize(&srv->ipc_rx_latency_hist, out_summary);
 }
 
 static int publish_mt_state_locked(nr_bap_ipc_server_t *srv, const iab_ipc_mt_ready_t *state, bool require_client)
@@ -768,6 +852,10 @@ int nr_bap_ipc_push_mt_to_du(nr_bap_ipc_server_t *srv,
   slot->pdu_len = (uint16_t)pdu_len;
   slot->flags = flags;
   slot->reserved0 = 0u;
+  const uint64_t tx_mono_ns = nr_bap_mono_ns();
+  for (size_t i = 0; i < sizeof(tx_mono_ns); ++i) {
+    slot->hdr_pad[i] = (uint8_t)((tx_mono_ns >> (i * 8u)) & 0xFFu);
+  }
   memcpy(slot->data, pdu, pdu_len);
 
   atomic_store_explicit(&ring->write_idx, w + 1u, memory_order_release);

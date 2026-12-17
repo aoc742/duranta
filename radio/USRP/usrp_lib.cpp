@@ -36,6 +36,7 @@
 #include <sys/resource.h>
 
 #include "openair1/PHY/sse_intrin.h"
+#include "openair1/PHY/NR_UE_TRANSPORT/nr_ue_rf_blanking.h"
 #include "usrp_converters.hpp"
 
 
@@ -89,6 +90,8 @@ typedef struct {
   //int first_rx;
   //! timestamp of RX packet
   openair0_timestamp_t rx_timestamp;
+  //! half-duplex IAB RF blanking & telemetry
+  nr_ue_rf_blanking_state_t rf_blanking;
 } usrp_state_t;
 
 //void print_notes(void)
@@ -506,6 +509,7 @@ static int trx_usrp_write(openair0_device_t *device,
      last_packet_state  = true;
     }
 
+    nr_ue_rf_blanking_note_tx(&s->rf_blanking, (uint64_t)timestamp, nsamps);
     if (usrp_tx_thread == 0) {
       s->tx_md.has_time_spec = true;
       s->tx_md.start_of_burst = (s->tx_count == 0) ? true : first_packet_state;
@@ -723,6 +727,7 @@ static int trx_usrp_read(openair0_device_t *device, openair0_timestamp_t *ptimes
   s->rx_count += nsamps;
   s->rx_timestamp = s->rx_md.time_spec.to_ticks(s->sample_rate);
   *ptimestamp = s->rx_timestamp;
+  (void)nr_ue_rf_blanking_on_rx(&s->rf_blanking, (uint64_t)*ptimestamp, buff, cc, samples_received);
 
   T(T_USRP_RX_ANT0, T_INT(s->rx_timestamp), T_BUFFER(buff[0], samples_received*4));
 
@@ -1509,6 +1514,7 @@ extern "C" {
   device->trx_read_func  = trx_usrp_read;
   device->trx_set_beams = (device->openair0_cfg->gpio_controller != RU_GPIO_CONTROL_NONE) ? trx_set_beam : NULL;
   s->sample_rate = openair0_cfg[0].sample_rate;
+  nr_ue_rf_blanking_init(&s->rf_blanking, false, 0);
 
   // TODO:
   // init tx_forward_nsamps based usrp_time_offset ex

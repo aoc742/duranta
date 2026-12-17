@@ -972,7 +972,7 @@ TEST(nr_bap_entity, periodic_fc_child_peers_and_rewritten_vs_rerouted_counters)
   ASSERT_EQ(nr_bap_entity_add_transit_map(&ent, &tm21), 0);
 
   // 1) Pure fast-rerouted PDU (link 20 down -> reroute p1 to p2 via 21): rerouted_pdus=1, rewritten_pdus=0
-  ASSERT_EQ(nr_bap_routing_set_link_state(&ent.routing, 20, false), 0);
+  ASSERT_EQ(nr_bap_entity_set_link_state(&ent, 20, false), 0);
   uint8_t pdu_reroute[7] = {0};
   const nr_bap_data_hdr_t h1 = {.routing_id = p1};
   ASSERT_EQ(nr_bap_encode_data_hdr(pdu_reroute, &h1), 0);
@@ -1451,8 +1451,11 @@ TEST(nr_bap_entity, iab_mt_colocated_du_downstream_route_excluded_from_alt_up_pa
   const nr_bap_routing_id_t dl_child_5 = {0x005, 0};
   ASSERT_EQ(nr_bap_entity_add_downstream_route(&ent, &dl_child_3, 0x003), 0);
   ASSERT_EQ(nr_bap_entity_add_route(&ent, &dl_child_5, 0x005), 0);
-  EXPECT_EQ(ent.num_child_peers, 0u);
-  EXPECT_EQ(ent.num_downstream_peers, 1u);
+  size_t num_child = 99u;
+  size_t num_downstream = 99u;
+  ASSERT_EQ(nr_bap_entity_get_peer_counts(&ent, &num_child, &num_downstream), 0);
+  EXPECT_EQ(num_child, 0u);
+  EXPECT_EQ(num_downstream, 1u);
 
   EXPECT_FALSE(nr_bap_entity_has_alternate_up_path(&ent, 0x001));
   ASSERT_EQ(nr_bap_entity_trigger_bh_rlf(&ent, 0x001), 0);
@@ -1474,7 +1477,8 @@ TEST(nr_bap_entity, iab_mt_colocated_du_downstream_route_excluded_from_alt_up_pa
 
   // Verify removing downstream route cleans downstream_peers
   ASSERT_EQ(nr_bap_entity_remove_route(&ent, &dl_child_3), 0);
-  EXPECT_EQ(ent.num_downstream_peers, 0u);
+  ASSERT_EQ(nr_bap_entity_get_peer_counts(&ent, nullptr, &num_downstream), 0);
+  EXPECT_EQ(num_downstream, 0u);
 
   nr_bap_entity_destroy(&ent);
 }

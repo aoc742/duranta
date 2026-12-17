@@ -8,6 +8,35 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
+
+#ifdef __cplusplus
+extern "C++" {
+#include <atomic>
+}
+#define NR_BAP_ATOMIC(T) std::atomic<T>
+#define nr_bap_atomic_load(ptr, mo) (ptr)->load(mo)
+#define nr_bap_atomic_store(ptr, val, mo) (ptr)->store((val), (mo))
+#define nr_bap_atomic_fetch_add(ptr, val, mo) (ptr)->fetch_add((val), (mo))
+#define nr_bap_atomic_fetch_sub(ptr, val, mo) (ptr)->fetch_sub((val), (mo))
+#define nr_bap_atomic_cas_weak(ptr, exp, des, s_mo, f_mo) (ptr)->compare_exchange_weak(*(exp), (des), (s_mo), (f_mo))
+#define nr_bap_mo_relaxed std::memory_order_relaxed
+#define nr_bap_mo_acquire std::memory_order_acquire
+#define nr_bap_mo_release std::memory_order_release
+#define nr_bap_mo_acq_rel std::memory_order_acq_rel
+#else
+#include <stdatomic.h>
+#define NR_BAP_ATOMIC(T) _Atomic(T)
+#define nr_bap_atomic_load(ptr, mo) atomic_load_explicit((ptr), (mo))
+#define nr_bap_atomic_store(ptr, val, mo) atomic_store_explicit((ptr), (val), (mo))
+#define nr_bap_atomic_fetch_add(ptr, val, mo) atomic_fetch_add_explicit((ptr), (val), (mo))
+#define nr_bap_atomic_fetch_sub(ptr, val, mo) atomic_fetch_sub_explicit((ptr), (val), (mo))
+#define nr_bap_atomic_cas_weak(ptr, exp, des, s_mo, f_mo) atomic_compare_exchange_weak_explicit((ptr), (exp), (des), (s_mo), (f_mo))
+#define nr_bap_mo_relaxed memory_order_relaxed
+#define nr_bap_mo_acquire memory_order_acquire
+#define nr_bap_mo_release memory_order_release
+#define nr_bap_mo_acq_rel memory_order_acq_rel
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -152,6 +181,122 @@ typedef struct {
   uint64_t rx_reserved_ctrl_pdus;
   uint64_t fc_throttled_pdus;
 } nr_bap_stats_t;
+
+#define NR_BAP_LATENCY_NUM_BUCKETS 8U
+
+typedef struct {
+  /* Buckets: <10us, <25us, <50us, <100us, <200us, <500us, <1000us, >=1000us */
+  NR_BAP_ATOMIC(uint64_t) buckets[NR_BAP_LATENCY_NUM_BUCKETS];
+  NR_BAP_ATOMIC(uint64_t) count;
+  NR_BAP_ATOMIC(uint64_t) sum_ns;
+  NR_BAP_ATOMIC(uint64_t) max_ns;
+} nr_bap_latency_hist_t;
+
+typedef struct {
+  uint64_t buckets[NR_BAP_LATENCY_NUM_BUCKETS];
+  uint64_t count;
+  uint64_t sum_ns;
+  uint64_t max_ns;
+  double p50_us;
+  double p99_us;
+} nr_bap_latency_summary_t;
+
+static inline uint64_t nr_bap_mono_ns(void)
+{
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static inline void nr_bap_latency_hist_reset(nr_bap_latency_hist_t *hist)
+{
+  if (hist == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < NR_BAP_LATENCY_NUM_BUCKETS; ++i) {
+    nr_bap_atomic_store(&hist->buckets[i], 0ULL, nr_bap_mo_relaxed);
+  }
+  nr_bap_atomic_store(&hist->count, 0ULL, nr_bap_mo_relaxed);
+  nr_bap_atomic_store(&hist->sum_ns, 0ULL, nr_bap_mo_relaxed);
+  nr_bap_atomic_store(&hist->max_ns, 0ULL, nr_bap_mo_relaxed);
+}
+
+static inline void nr_bap_latency_hist_record(nr_bap_latency_hist_t *hist, uint64_t latency_ns)
+{
+  if (hist == NULL) {
+    return;
+  }
+  size_t b = 7u;
+  if (latency_ns < 10000ULL) {
+    b = 0u;
+  } else if (latency_ns < 25000ULL) {
+    b = 1u;
+  } else if (latency_ns < 50000ULL) {
+    b = 2u;
+  } else if (latency_ns < 100000ULL) {
+    b = 3u;
+  } else if (latency_ns < 200000ULL) {
+    b = 4u;
+  } else if (latency_ns < 500000ULL) {
+    b = 5u;
+  } else if (latency_ns < 1000000ULL) {
+    b = 6u;
+  }
+  nr_bap_atomic_fetch_add(&hist->buckets[b], 1ULL, nr_bap_mo_relaxed);
+  nr_bap_atomic_fetch_add(&hist->count, 1ULL, nr_bap_mo_relaxed);
+  nr_bap_atomic_fetch_add(&hist->sum_ns, latency_ns, nr_bap_mo_relaxed);
+  uint64_t cur = nr_bap_atomic_load(&hist->max_ns, nr_bap_mo_relaxed);
+  while (latency_ns > cur && !nr_bap_atomic_cas_weak(&hist->max_ns, &cur, latency_ns, nr_bap_mo_relaxed, nr_bap_mo_relaxed)) {
+  }
+}
+
+static inline void nr_bap_latency_hist_summarize(const nr_bap_latency_hist_t *hist, nr_bap_latency_summary_t *out)
+{
+  static const double kBucketUpperUs[NR_BAP_LATENCY_NUM_BUCKETS] = {10.0, 25.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0};
+  if (out == NULL) {
+    return;
+  }
+  out->count = 0;
+  out->sum_ns = 0;
+  out->max_ns = 0;
+  out->p50_us = 0.0;
+  out->p99_us = 0.0;
+  for (size_t i = 0; i < NR_BAP_LATENCY_NUM_BUCKETS; ++i) {
+    out->buckets[i] = 0;
+  }
+  if (hist == NULL) {
+    return;
+  }
+  uint64_t total_from_buckets = 0;
+  for (size_t i = 0; i < NR_BAP_LATENCY_NUM_BUCKETS; ++i) {
+    out->buckets[i] = nr_bap_atomic_load((NR_BAP_ATOMIC(uint64_t) *)&hist->buckets[i], nr_bap_mo_relaxed);
+    total_from_buckets += out->buckets[i];
+  }
+  out->count = nr_bap_atomic_load((NR_BAP_ATOMIC(uint64_t) *)&hist->count, nr_bap_mo_relaxed);
+  out->sum_ns = nr_bap_atomic_load((NR_BAP_ATOMIC(uint64_t) *)&hist->sum_ns, nr_bap_mo_relaxed);
+  out->max_ns = nr_bap_atomic_load((NR_BAP_ATOMIC(uint64_t) *)&hist->max_ns, nr_bap_mo_relaxed);
+  if (total_from_buckets == 0) {
+    return;
+  }
+  const uint64_t t50 = (total_from_buckets * 50ULL + 99ULL) / 100ULL;
+  const uint64_t t99 = (total_from_buckets * 99ULL + 99ULL) / 100ULL;
+  uint64_t acc = 0;
+  bool got50 = false;
+  bool got99 = false;
+  const double max_us = (double)out->max_ns / 1000.0;
+  for (size_t i = 0; i < NR_BAP_LATENCY_NUM_BUCKETS; ++i) {
+    acc += out->buckets[i];
+    const double ub = (i == 7u && max_us > kBucketUpperUs[i]) ? max_us : kBucketUpperUs[i];
+    if (!got50 && acc >= t50) {
+      out->p50_us = (ub < max_us || i < 7u) ? ub : max_us;
+      got50 = true;
+    }
+    if (!got99 && acc >= t99) {
+      out->p99_us = (ub < max_us || i < 7u) ? ub : max_us;
+      got99 = true;
+    }
+  }
+}
 
 static inline bool nr_bap_is_valid_address(uint16_t addr)
 {
