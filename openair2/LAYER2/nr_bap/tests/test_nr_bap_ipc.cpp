@@ -946,6 +946,151 @@ TEST(NrBapIpcTest, StopExitsImmediatelyDuringDuToMtBackpressure)
   EXPECT_LT(stop_ctx.attempts.load(std::memory_order_acquire), 50);
 }
 
+TEST(NrBapIpc, Phase7TddAndMtUpdateMessagesRoundtrip)
+{
+  // Verify exact ABI struct sizes mandated by SPEC_PHASE7
+  EXPECT_EQ(IAB_IPC_MAGIC, 0x49414235u);
+  EXPECT_EQ(IAB_IPC_VERSION, 1u);
+  EXPECT_EQ(sizeof(iab_ipc_timing_sync_t), 24u);
+  EXPECT_EQ(sizeof(iab_ipc_tdd_hsna_cfg_t), 484u);
+  EXPECT_EQ(sizeof(iab_ipc_pre_bsr_trigger_t), 8u);
+
+  char dir[] = "/tmp/bap_ipc_p7_XXXXXX";
+  ASSERT_NE(mkdtemp(dir), nullptr);
+  char uds[108];
+  snprintf(uds, sizeof(uds), "%s/bus.sock", dir);
+
+  struct CbCtx {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool got_pre_bsr = false;
+    iab_ipc_pre_bsr_trigger_t trig = {};
+  } cb_ctx;
+
+  nr_bap_ipc_callbacks_t cbs = {};
+  cbs.ctx = &cb_ctx;
+  cbs.on_pre_bsr_trigger = [](void *c, const iab_ipc_pre_bsr_trigger_t *t) {
+    auto *ctx = static_cast<CbCtx *>(c);
+    std::lock_guard<std::mutex> lk(ctx->mtx);
+    ctx->trig = *t;
+    ctx->got_pre_bsr = true;
+    ctx->cv.notify_all();
+  };
+
+  nr_bap_ipc_server_t srv;
+  ASSERT_EQ(nr_bap_ipc_start(&srv, uds, &cbs), 0);
+
+  const int cfd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+  ASSERT_GE(cfd, 0);
+  struct sockaddr_un uaddr = {};
+  uaddr.sun_family = AF_UNIX;
+  snprintf(uaddr.sun_path, sizeof(uaddr.sun_path), "%s", uds);
+  ASSERT_EQ(connect(cfd, reinterpret_cast<struct sockaddr *>(&uaddr), sizeof(uaddr)), 0);
+
+  auto recv_frame = [](int fd, iab_ipc_hdr_t *out_hdr, std::vector<uint8_t> *out_payload) -> bool {
+    struct pollfd pfd = {fd, POLLIN, 0};
+    if (poll(&pfd, 1, 2000) <= 0)
+      return false;
+    uint8_t buf[2048] = {};
+    const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+    if (n < static_cast<ssize_t>(sizeof(iab_ipc_hdr_t)))
+      return false;
+    memcpy(out_hdr, buf, sizeof(*out_hdr));
+    out_payload->assign(buf + sizeof(iab_ipc_hdr_t), buf + n);
+    return true;
+  };
+
+  iab_ipc_mt_ready_t mt = {};
+  mt.bap_address = 0x002;
+  mt.donor_bap_address = 0x001;
+  mt.parent_bap_address = 0x001;
+  mt.has_ipv4 = 1;
+  ASSERT_EQ(inet_pton(AF_INET, "10.53.3.20", &mt.f1c_ipv4_be), 1);
+  mt.f1u_ipv4_be = mt.f1c_ipv4_be;
+  ASSERT_EQ(nr_bap_ipc_publish_mt_ready(&srv, &mt), 0);
+
+  iab_ipc_hdr_t hdr = {};
+  std::vector<uint8_t> payload;
+  ASSERT_TRUE(recv_frame(cfd, &hdr, &payload));
+  EXPECT_EQ(hdr.msg_type, IAB_IPC_MSG_MT_READY);
+
+  // Msg 3: TIMING_SYNC
+  iab_ipc_timing_sync_t sync = {};
+  sync.t_delta_ns = -125000;
+  sync.ta_ns = 32000;
+  sync.sfn = 42;
+  sync.slot = 7;
+  ASSERT_EQ(nr_bap_ipc_send_timing_sync(&srv, &sync), 0);
+  ASSERT_TRUE(recv_frame(cfd, &hdr, &payload));
+  EXPECT_EQ(hdr.msg_type, IAB_IPC_MSG_TIMING_SYNC);
+  ASSERT_EQ(payload.size(), sizeof(sync));
+  iab_ipc_timing_sync_t got_sync = {};
+  memcpy(&got_sync, payload.data(), sizeof(got_sync));
+  EXPECT_EQ(got_sync.t_delta_ns, -125000);
+  EXPECT_EQ(got_sync.sfn, 42u);
+
+  // Msg 4: TDD_HSNA_CFG
+  iab_ipc_tdd_hsna_cfg_t hsna = {};
+  hsna.period_slots = 10;
+  hsna.num_entries = 10;
+  hsna.dl_type[0] = 0; // H
+  hsna.dl_type[1] = 3; // S_IA
+  hsna.ul_type[1] = 2; // NA
+  ASSERT_EQ(nr_bap_ipc_send_hsna_cfg(&srv, &hsna), 0);
+  ASSERT_TRUE(recv_frame(cfd, &hdr, &payload));
+  EXPECT_EQ(hdr.msg_type, IAB_IPC_MSG_TDD_HSNA_CFG);
+  ASSERT_EQ(payload.size(), sizeof(hsna));
+  iab_ipc_tdd_hsna_cfg_t got_hsna = {};
+  memcpy(&got_hsna, payload.data(), sizeof(got_hsna));
+  EXPECT_EQ(got_hsna.dl_type[1], 3u);
+  EXPECT_EQ(got_hsna.ul_type[1], 2u);
+
+  // Msg 7: MT_UPDATE (handoff IP update)
+  ASSERT_EQ(inet_pton(AF_INET, "10.53.4.20", &mt.f1c_ipv4_be), 1);
+  mt.f1u_ipv4_be = mt.f1c_ipv4_be;
+  ASSERT_EQ(nr_bap_ipc_publish_mt_update(&srv, &mt), 0);
+  ASSERT_TRUE(recv_frame(cfd, &hdr, &payload));
+  EXPECT_EQ(hdr.msg_type, IAB_IPC_MSG_MT_UPDATE);
+
+  // Msg 5: PRE_BSR_TRIGGER (DU -> MT)
+  struct {
+    iab_ipc_hdr_t hdr;
+    iab_ipc_pre_bsr_trigger_t body;
+  } __attribute__((packed)) msg5 = {};
+  msg5.hdr.magic = IAB_IPC_MAGIC;
+  msg5.hdr.version = IAB_IPC_VERSION;
+  msg5.hdr.msg_type = IAB_IPC_MSG_PRE_BSR_TRIGGER;
+  msg5.hdr.seq = 1;
+  msg5.hdr.payload_len = sizeof(msg5.body);
+  msg5.body.lcg_id = 3;
+  msg5.body.delay_budget_ms = 2;
+  msg5.body.pending_bytes = 8192;
+  ASSERT_EQ(send(cfd, &msg5, sizeof(msg5), 0), static_cast<ssize_t>(sizeof(msg5)));
+
+  {
+    std::unique_lock<std::mutex> lk(cb_ctx.mtx);
+    ASSERT_TRUE(cb_ctx.cv.wait_for(lk, std::chrono::seconds(2), [&] { return cb_ctx.got_pre_bsr; }));
+    EXPECT_EQ(cb_ctx.trig.lcg_id, 3u);
+    EXPECT_EQ(cb_ctx.trig.pending_bytes, 8192u);
+  }
+
+  close(cfd);
+
+  // MT_UPDATE before a client is connected/reconnected returns -ENOTCONN while refreshing cached mt_ready
+  ASSERT_EQ(inet_pton(AF_INET, "10.53.4.21", &mt.f1c_ipv4_be), 1);
+  mt.f1u_ipv4_be = mt.f1c_ipv4_be;
+  // Wait briefly for ctrl_thread to process EOF and reset client_fd = -1
+  for (int i = 0; i < 40 && atomic_load_explicit(&srv.client_connected, std::memory_order_acquire); ++i) {
+    usleep(5000);
+  }
+  EXPECT_EQ(nr_bap_ipc_publish_mt_update(&srv, &mt), -ENOTCONN);
+  EXPECT_EQ(srv.mt_ready.f1c_ipv4_be, mt.f1c_ipv4_be);
+
+  nr_bap_ipc_stop(&srv);
+  unlink(uds);
+  rmdir(dir);
+}
+
 } // namespace
 
 int main(int argc, char **argv)

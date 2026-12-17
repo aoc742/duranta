@@ -344,9 +344,11 @@ int nr_bap_tun_add_ip_addr(nr_bap_tun_t *tun, const char *ip_str, uint8_t prefix
   if (parse_ip_str(ip_str, prefix_len, &is_ipv6, bytes) != 0) {
     return -EINVAL;
   }
-  const int rc = netlink_addr_op(tun->ifname, true, is_ipv6, bytes, prefix_len);
-  if (rc != 0 && rc != -EEXIST) {
-    return rc;
+  if (!tun->dry_run_no_netlink) {
+    const int rc = netlink_addr_op(tun->ifname, true, is_ipv6, bytes, prefix_len);
+    if (rc != 0 && rc != -EEXIST) {
+      return rc;
+    }
   }
 
   const size_t cmp_len = is_ipv6 ? 16u : 4u;
@@ -377,9 +379,11 @@ int nr_bap_tun_del_ip_addr(nr_bap_tun_t *tun, const char *ip_str, uint8_t prefix
   if (parse_ip_str(ip_str, prefix_len, &is_ipv6, bytes) != 0) {
     return -EINVAL;
   }
-  const int rc = netlink_addr_op(tun->ifname, false, is_ipv6, bytes, prefix_len);
-  if (rc != 0) {
-    return rc;
+  if (!tun->dry_run_no_netlink) {
+    const int rc = netlink_addr_op(tun->ifname, false, is_ipv6, bytes, prefix_len);
+    if (rc != 0) {
+      return rc;
+    }
   }
 
   const size_t cmp_len = is_ipv6 ? 16u : 4u;
@@ -389,6 +393,351 @@ int nr_bap_tun_del_ip_addr(nr_bap_tun_t *tun, const char *ip_str, uint8_t prefix
       tun->addrs[i] = tun->addrs[tun->num_addrs - 1];
       memset(&tun->addrs[tun->num_addrs - 1], 0, sizeof(tun->addrs[tun->num_addrs - 1]));
       tun->num_addrs--;
+      break;
+    }
+  }
+  return 0;
+}
+
+int nr_bap_tun_transition_ip_addr(nr_bap_tun_t *tun,
+                                  const char *old_ip,
+                                  uint8_t old_prefix,
+                                  const char *new_ip,
+                                  uint8_t new_prefix,
+                                  bool keep_old)
+{
+  if (tun == NULL || new_ip == NULL || new_ip[0] == '\0') {
+    return -EINVAL;
+  }
+  const int add_rc = nr_bap_tun_add_ip_addr(tun, new_ip, new_prefix);
+  if (add_rc != 0) {
+    return add_rc;
+  }
+  if (!keep_old && old_ip != NULL && old_ip[0] != '\0'
+      && (strcmp(old_ip, new_ip) != 0 || old_prefix != new_prefix)) {
+    const int del_rc = nr_bap_tun_del_ip_addr(tun, old_ip, old_prefix);
+    if (del_rc != 0 && del_rc != -EADDRNOTAVAIL && del_rc != -ENOENT) {
+      return del_rc;
+    }
+  }
+  return 0;
+}
+
+static int netlink_route_op(const char *ifname,
+                            bool add,
+                            bool is_ipv6,
+                            const uint8_t *dst_bytes,
+                            const uint8_t *gw_bytes,
+                            const uint8_t *prefsrc_bytes)
+{
+  const unsigned int ifindex = if_nametoindex(ifname);
+  if (ifindex == 0) {
+    return -ENODEV;
+  }
+
+  struct {
+    struct nlmsghdr nh;
+    struct rtmsg rt;
+    char attr_buf[192];
+  } req;
+  memset(&req, 0, sizeof(req));
+
+  req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(req.rt));
+  req.nh.nlmsg_type = add ? RTM_NEWROUTE : RTM_DELROUTE;
+  req.nh.nlmsg_flags = (uint16_t)(NLM_F_REQUEST | NLM_F_ACK | (add ? (NLM_F_CREATE | NLM_F_REPLACE) : 0));
+  req.nh.nlmsg_seq = 1;
+
+  req.rt.rtm_family = is_ipv6 ? AF_INET6 : AF_INET;
+  req.rt.rtm_dst_len = is_ipv6 ? 128u : 32u;
+  req.rt.rtm_table = RT_TABLE_MAIN;
+  req.rt.rtm_protocol = RTPROT_STATIC;
+  req.rt.rtm_scope = gw_bytes ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK;
+  req.rt.rtm_type = RTN_UNICAST;
+
+  const size_t addr_len = is_ipv6 ? 16u : 4u;
+
+  struct rtattr *rta = (struct rtattr *)((char *)&req + NLMSG_ALIGN(req.nh.nlmsg_len));
+  rta->rta_type = RTA_DST;
+  rta->rta_len = (uint16_t)RTA_LENGTH(addr_len);
+  memcpy(RTA_DATA(rta), dst_bytes, addr_len);
+  req.nh.nlmsg_len = NLMSG_ALIGN(req.nh.nlmsg_len) + RTA_ALIGN(rta->rta_len);
+
+  if (gw_bytes != NULL) {
+    rta = (struct rtattr *)((char *)&req + NLMSG_ALIGN(req.nh.nlmsg_len));
+    rta->rta_type = RTA_GATEWAY;
+    rta->rta_len = (uint16_t)RTA_LENGTH(addr_len);
+    memcpy(RTA_DATA(rta), gw_bytes, addr_len);
+    req.nh.nlmsg_len = NLMSG_ALIGN(req.nh.nlmsg_len) + RTA_ALIGN(rta->rta_len);
+  }
+
+  if (add && prefsrc_bytes != NULL) {
+    rta = (struct rtattr *)((char *)&req + NLMSG_ALIGN(req.nh.nlmsg_len));
+    rta->rta_type = RTA_PREFSRC;
+    rta->rta_len = (uint16_t)RTA_LENGTH(addr_len);
+    memcpy(RTA_DATA(rta), prefsrc_bytes, addr_len);
+    req.nh.nlmsg_len = NLMSG_ALIGN(req.nh.nlmsg_len) + RTA_ALIGN(rta->rta_len);
+  }
+
+  uint32_t oif = (uint32_t)ifindex;
+  rta = (struct rtattr *)((char *)&req + NLMSG_ALIGN(req.nh.nlmsg_len));
+  rta->rta_type = RTA_OIF;
+  rta->rta_len = (uint16_t)RTA_LENGTH(sizeof(oif));
+  memcpy(RTA_DATA(rta), &oif, sizeof(oif));
+  req.nh.nlmsg_len = NLMSG_ALIGN(req.nh.nlmsg_len) + RTA_ALIGN(rta->rta_len);
+
+  const int nl_fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+  if (nl_fd < 0) {
+    return -errno;
+  }
+
+  struct sockaddr_nl dst;
+  memset(&dst, 0, sizeof(dst));
+  dst.nl_family = AF_NETLINK;
+
+  const ssize_t sent = sendto(nl_fd, &req, req.nh.nlmsg_len, 0, (const struct sockaddr *)&dst, sizeof(dst));
+  if (sent < 0) {
+    const int err = -errno;
+    close(nl_fd);
+    return err;
+  }
+
+  char resp[512];
+  const ssize_t recvd = recv(nl_fd, resp, sizeof(resp), 0);
+  close(nl_fd);
+  if (recvd < 0) {
+    return -errno;
+  }
+
+  const struct nlmsghdr *nh = (const struct nlmsghdr *)resp;
+  if (!NLMSG_OK(nh, (size_t)recvd) || nh->nlmsg_type != NLMSG_ERROR) {
+    return -EPROTO;
+  }
+  const struct nlmsgerr *err = (const struct nlmsgerr *)NLMSG_DATA(nh);
+  return err->error;
+}
+
+int nr_bap_tun_replace_host_route(nr_bap_tun_t *tun, const char *dst_ip, const char *gw_ip)
+{
+  if (tun == NULL || dst_ip == NULL) {
+    return -EINVAL;
+  }
+  bool dst_v6 = false;
+  uint8_t dst_bytes[16];
+  if (parse_ip_str(dst_ip, strchr(dst_ip, ':') ? 128u : 32u, &dst_v6, dst_bytes) != 0) {
+    return -EINVAL;
+  }
+  bool has_gw = (gw_ip != NULL && gw_ip[0] != '\0');
+  bool gw_v6 = false;
+  uint8_t gw_bytes[16] = {0};
+  if (has_gw) {
+    if (parse_ip_str(gw_ip, strchr(gw_ip, ':') ? 128u : 32u, &gw_v6, gw_bytes) != 0 || gw_v6 != dst_v6) {
+      return -EINVAL;
+    }
+  }
+  if (!tun->dry_run_no_netlink) {
+    const int rc = netlink_route_op(tun->ifname, true, dst_v6, dst_bytes, has_gw ? gw_bytes : NULL, NULL);
+    if (rc != 0) {
+      return rc;
+    }
+  }
+
+  const size_t cmp_len = dst_v6 ? 16u : 4u;
+  for (size_t i = 0; i < tun->num_routes; ++i) {
+    if (tun->routes[i].valid && tun->routes[i].is_ipv6 == dst_v6 && memcmp(tun->routes[i].dst_addr, dst_bytes, cmp_len) == 0) {
+      tun->routes[i].has_gw = has_gw;
+      if (has_gw) {
+        memcpy(tun->routes[i].gw_addr, gw_bytes, cmp_len);
+      } else {
+        memset(tun->routes[i].gw_addr, 0, sizeof(tun->routes[i].gw_addr));
+      }
+      tun->routes[i].has_prefsrc = false;
+      memset(tun->routes[i].prefsrc_addr, 0, sizeof(tun->routes[i].prefsrc_addr));
+      return 0;
+    }
+  }
+  if (tun->num_routes >= NR_BAP_TUN_MAX_ROUTES) {
+    return -ENOSPC;
+  }
+  tun->routes[tun->num_routes].is_ipv6 = dst_v6;
+  memcpy(tun->routes[tun->num_routes].dst_addr, dst_bytes, cmp_len);
+  tun->routes[tun->num_routes].has_gw = has_gw;
+  if (has_gw) {
+    memcpy(tun->routes[tun->num_routes].gw_addr, gw_bytes, cmp_len);
+  }
+  tun->routes[tun->num_routes].has_prefsrc = false;
+  memset(tun->routes[tun->num_routes].prefsrc_addr, 0, sizeof(tun->routes[tun->num_routes].prefsrc_addr));
+  tun->routes[tun->num_routes].valid = true;
+  tun->num_routes++;
+  return 0;
+}
+
+int nr_bap_tun_update_host_routes_prefsrc(nr_bap_tun_t *tun, const char *prefsrc_ip)
+{
+  if (tun == NULL || prefsrc_ip == NULL || prefsrc_ip[0] == '\0') {
+    return -EINVAL;
+  }
+  bool is_v6 = false;
+  uint8_t prefsrc_bytes[16];
+  if (parse_ip_str(prefsrc_ip, strchr(prefsrc_ip, ':') ? 128u : 32u, &is_v6, prefsrc_bytes) != 0) {
+    return -EINVAL;
+  }
+  const size_t addr_len = is_v6 ? 16u : 4u;
+
+  if (!tun->dry_run_no_netlink) {
+    const unsigned int ifindex = if_nametoindex(tun->ifname);
+    if (ifindex == 0) {
+      return -ENODEV;
+    }
+
+    const int nl_fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (nl_fd < 0) {
+      return -errno;
+    }
+
+    struct {
+      struct nlmsghdr nh;
+      struct rtmsg rt;
+    } dump_req;
+    memset(&dump_req, 0, sizeof(dump_req));
+    dump_req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(dump_req.rt));
+    dump_req.nh.nlmsg_type = RTM_GETROUTE;
+    dump_req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    dump_req.nh.nlmsg_seq = 1;
+    dump_req.rt.rtm_family = is_v6 ? AF_INET6 : AF_INET;
+    dump_req.rt.rtm_table = RT_TABLE_MAIN;
+
+    struct sockaddr_nl dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.nl_family = AF_NETLINK;
+    if (sendto(nl_fd, &dump_req, dump_req.nh.nlmsg_len, 0, (const struct sockaddr *)&dst, sizeof(dst)) < 0) {
+      const int err = -errno;
+      close(nl_fd);
+      return err;
+    }
+
+    struct {
+      uint8_t dst[16];
+      uint8_t gw[16];
+      bool has_gw;
+    } matched[64];
+    size_t num_matched = 0;
+    const uint8_t host_len = is_v6 ? 128u : 32u;
+    bool done = false;
+    int dump_rc = 0;
+
+    while (!done) {
+      char buf[8192];
+      const ssize_t n = recv(nl_fd, buf, sizeof(buf), 0);
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        dump_rc = -errno;
+        break;
+      }
+      if (n == 0) {
+        break;
+      }
+      int rem = (int)n;
+      for (const struct nlmsghdr *nh = (const struct nlmsghdr *)buf; NLMSG_OK(nh, (size_t)rem);
+           nh = NLMSG_NEXT(nh, rem)) {
+        if (nh->nlmsg_type == NLMSG_DONE) {
+          done = true;
+          break;
+        }
+        if (nh->nlmsg_type == NLMSG_ERROR) {
+          const struct nlmsgerr *err = (const struct nlmsgerr *)NLMSG_DATA(nh);
+          dump_rc = (err->error < 0) ? err->error : -EPROTO;
+          done = true;
+          break;
+        }
+        if (nh->nlmsg_type != RTM_NEWROUTE || nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct rtmsg))) {
+          continue;
+        }
+        const struct rtmsg *rt = (const struct rtmsg *)NLMSG_DATA(nh);
+        if (rt->rtm_family != (is_v6 ? AF_INET6 : AF_INET) || rt->rtm_table != RT_TABLE_MAIN
+            || rt->rtm_type != RTN_UNICAST || rt->rtm_dst_len != host_len) {
+          continue;
+        }
+        uint32_t oif = 0;
+        bool has_dst = false;
+        bool has_gw = false;
+        uint8_t dst_bytes[16] = {0};
+        uint8_t gw_bytes[16] = {0};
+        int attr_len = (int)RTM_PAYLOAD(nh);
+        for (const struct rtattr *rta = RTM_RTA(rt); RTA_OK(rta, attr_len); rta = RTA_NEXT(rta, attr_len)) {
+          if (rta->rta_type == RTA_OIF && RTA_PAYLOAD(rta) >= sizeof(oif)) {
+            memcpy(&oif, RTA_DATA(rta), sizeof(oif));
+          } else if (rta->rta_type == RTA_DST && RTA_PAYLOAD(rta) >= addr_len) {
+            memcpy(dst_bytes, RTA_DATA(rta), addr_len);
+            has_dst = true;
+          } else if (rta->rta_type == RTA_GATEWAY && RTA_PAYLOAD(rta) >= addr_len) {
+            memcpy(gw_bytes, RTA_DATA(rta), addr_len);
+            has_gw = true;
+          }
+        }
+        if (oif == ifindex && has_dst && num_matched < 64u) {
+          memcpy(matched[num_matched].dst, dst_bytes, addr_len);
+          matched[num_matched].has_gw = has_gw;
+          if (has_gw) {
+            memcpy(matched[num_matched].gw, gw_bytes, addr_len);
+          } else {
+            memset(matched[num_matched].gw, 0, sizeof(matched[num_matched].gw));
+          }
+          num_matched++;
+        }
+      }
+    }
+    close(nl_fd);
+    if (dump_rc != 0) {
+      return dump_rc;
+    }
+
+    for (size_t i = 0; i < num_matched; ++i) {
+      const int rc = netlink_route_op(tun->ifname,
+                                      true,
+                                      is_v6,
+                                      matched[i].dst,
+                                      matched[i].has_gw ? matched[i].gw : NULL,
+                                      prefsrc_bytes);
+      if (rc != 0) {
+        return rc;
+      }
+    }
+  }
+
+  for (size_t i = 0; i < tun->num_routes; ++i) {
+    if (tun->routes[i].valid && tun->routes[i].is_ipv6 == is_v6) {
+      tun->routes[i].has_prefsrc = true;
+      memcpy(tun->routes[i].prefsrc_addr, prefsrc_bytes, addr_len);
+    }
+  }
+  return 0;
+}
+
+int nr_bap_tun_del_host_route(nr_bap_tun_t *tun, const char *dst_ip)
+{
+  if (tun == NULL || dst_ip == NULL) {
+    return -EINVAL;
+  }
+  bool dst_v6 = false;
+  uint8_t dst_bytes[16];
+  if (parse_ip_str(dst_ip, strchr(dst_ip, ':') ? 128u : 32u, &dst_v6, dst_bytes) != 0) {
+    return -EINVAL;
+  }
+  if (!tun->dry_run_no_netlink) {
+    const int rc = netlink_route_op(tun->ifname, false, dst_v6, dst_bytes, NULL, NULL);
+    if (rc != 0 && rc != -ESRCH && rc != -ENOENT) {
+      return rc;
+    }
+  }
+
+  const size_t cmp_len = dst_v6 ? 16u : 4u;
+  for (size_t i = 0; i < tun->num_routes; ++i) {
+    if (tun->routes[i].valid && tun->routes[i].is_ipv6 == dst_v6 && memcmp(tun->routes[i].dst_addr, dst_bytes, cmp_len) == 0) {
+      tun->routes[i] = tun->routes[tun->num_routes - 1];
+      memset(&tun->routes[tun->num_routes - 1], 0, sizeof(tun->routes[tun->num_routes - 1]));
+      tun->num_routes--;
       break;
     }
   }

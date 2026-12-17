@@ -657,6 +657,28 @@ void nr_bap_ipc_stop(nr_bap_ipc_server_t *srv)
   cleanup_partial_server(srv);
 }
 
+static int publish_mt_state_locked(nr_bap_ipc_server_t *srv, const iab_ipc_mt_ready_t *state, bool require_client)
+{
+  srv->mt_ready = *state;
+  snprintf(srv->mt_ready.shm_name, sizeof(srv->mt_ready.shm_name), "%s", srv->shm_name);
+  srv->mt_ready.flags |= 0x01u; /* bit0: has_eventfds */
+  srv->has_mt_ready = true;
+
+  if (srv->client_fd < 0) {
+    return require_client ? -ENOTCONN : 0;
+  }
+
+  if (!srv->mt_ready_sent_to_client) {
+    const int fds[2] = {srv->mt_to_du_efd, srv->du_to_mt_efd};
+    const int rc = send_seqpacket_locked(srv, IAB_IPC_MSG_MT_READY, &srv->mt_ready, sizeof(srv->mt_ready), fds, 2u);
+    if (rc == 0) {
+      srv->mt_ready_sent_to_client = true;
+    }
+    return rc;
+  }
+  return send_seqpacket_locked(srv, IAB_IPC_MSG_MT_UPDATE, &srv->mt_ready, sizeof(srv->mt_ready), NULL, 0u);
+}
+
 int nr_bap_ipc_publish_mt_ready(nr_bap_ipc_server_t *srv, const iab_ipc_mt_ready_t *ready)
 {
   if (srv == NULL || !srv->initialized || ready == NULL) {
@@ -664,30 +686,21 @@ int nr_bap_ipc_publish_mt_ready(nr_bap_ipc_server_t *srv, const iab_ipc_mt_ready
   }
 
   pthread_mutex_lock(&srv->ctrl_mtx);
-  srv->mt_ready = *ready;
-  snprintf(srv->mt_ready.shm_name, sizeof(srv->mt_ready.shm_name), "%s", srv->shm_name);
-  srv->mt_ready.flags |= 0x01u; /* bit0: has_eventfds */
-  srv->has_mt_ready = true;
-
-  int rc = 0;
-  if (srv->client_fd >= 0) {
-    if (!srv->mt_ready_sent_to_client) {
-      const int fds[2] = {srv->mt_to_du_efd, srv->du_to_mt_efd};
-      rc = send_seqpacket_locked(srv, IAB_IPC_MSG_MT_READY, &srv->mt_ready, sizeof(srv->mt_ready), fds, 2u);
-      if (rc == 0) {
-        srv->mt_ready_sent_to_client = true;
-      }
-    } else {
-      rc = send_seqpacket_locked(srv, IAB_IPC_MSG_MT_UPDATE, &srv->mt_ready, sizeof(srv->mt_ready), NULL, 0u);
-    }
-  }
+  const int rc = publish_mt_state_locked(srv, ready, false);
   pthread_mutex_unlock(&srv->ctrl_mtx);
   return rc;
 }
 
 int nr_bap_ipc_publish_mt_update(nr_bap_ipc_server_t *srv, const iab_ipc_mt_ready_t *update)
 {
-  return nr_bap_ipc_publish_mt_ready(srv, update);
+  if (srv == NULL || !srv->initialized || update == NULL) {
+    return -EINVAL;
+  }
+
+  pthread_mutex_lock(&srv->ctrl_mtx);
+  const int rc = publish_mt_state_locked(srv, update, true);
+  pthread_mutex_unlock(&srv->ctrl_mtx);
+  return rc;
 }
 
 int nr_bap_ipc_send_bh_rlf(nr_bap_ipc_server_t *srv, const iab_ipc_bh_rlf_event_t *evt)

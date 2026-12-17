@@ -1479,6 +1479,66 @@ TEST(nr_bap_entity, iab_mt_colocated_du_downstream_route_excluded_from_alt_up_pa
   nr_bap_entity_destroy(&ent);
 }
 
+TEST(nr_bap_tun_miab, MultiIpTransitionAndHostRoutes)
+{
+  nr_bap_tun_t tun = {};
+  int sv[2] = {-1, -1};
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, sv), 0);
+  nr_bap_entity_t bap = {};
+  nr_bap_entity_config_t bcfg = make_default_cfg(0x002, NR_BAP_ROLE_IAB_MT);
+  nr_bap_entity_callbacks_t cbs = {};
+  ASSERT_EQ(nr_bap_entity_init(&bap, &bcfg, &cbs), 0);
+  ASSERT_EQ(nr_bap_tun_attach_fd(&tun, sv[0], "oaibap0", &bap), 0);
+  tun.dry_run_no_netlink = true;
+  const int pre_fd = tun.fd;
+  ASSERT_GE(pre_fd, 0);
+
+  // Donor-1 initial IP + /32 CU-CP/CU-UP routes
+  ASSERT_EQ(nr_bap_tun_add_ip_addr(&tun, "10.53.3.20", 24), 0);
+  ASSERT_EQ(nr_bap_tun_replace_host_route(&tun, "10.53.1.10", "10.53.3.1"), 0);
+  ASSERT_EQ(nr_bap_tun_replace_host_route(&tun, "10.53.2.11", "10.53.3.1"), 0);
+  EXPECT_EQ(tun.num_addrs, 1u);
+  EXPECT_EQ(tun.num_routes, 2u);
+
+  // Make-before-break transition to Donor-2 IP 10.53.4.20 while retaining 10.53.3.20 & keeping oaibap0 fd open
+  ASSERT_EQ(nr_bap_tun_transition_ip_addr(&tun, "10.53.3.20", 24, "10.53.4.20", 24, true), 0);
+  EXPECT_EQ(tun.fd, pre_fd);
+  EXPECT_EQ(tun.num_addrs, 2u);
+
+  // Switch /32 routes atomically to Donor-2 gateway 10.53.4.1 and verify prefsrc update
+  ASSERT_EQ(nr_bap_tun_replace_host_route(&tun, "10.53.1.10", "10.53.4.1"), 0);
+  ASSERT_EQ(nr_bap_tun_replace_host_route(&tun, "10.53.2.11", "10.53.4.1"), 0);
+  EXPECT_EQ(tun.num_routes, 2u);
+  uint8_t gw2_bytes[4] = {};
+  ASSERT_EQ(inet_pton(AF_INET, "10.53.4.1", gw2_bytes), 1);
+  EXPECT_EQ(memcmp(tun.routes[0].gw_addr, gw2_bytes, 4), 0);
+  EXPECT_EQ(memcmp(tun.routes[1].gw_addr, gw2_bytes, 4), 0);
+
+  ASSERT_EQ(nr_bap_tun_update_host_routes_prefsrc(&tun, "10.53.4.20"), 0);
+  uint8_t new_ip_bytes[4] = {};
+  ASSERT_EQ(inet_pton(AF_INET, "10.53.4.20", new_ip_bytes), 1);
+  EXPECT_TRUE(tun.routes[0].has_prefsrc);
+  EXPECT_TRUE(tun.routes[1].has_prefsrc);
+  EXPECT_TRUE(tun.routes[0].has_gw);
+  EXPECT_TRUE(tun.routes[1].has_gw);
+  EXPECT_EQ(memcmp(tun.routes[0].gw_addr, gw2_bytes, 4), 0);
+  EXPECT_EQ(memcmp(tun.routes[1].gw_addr, gw2_bytes, 4), 0);
+  EXPECT_EQ(memcmp(tun.routes[0].prefsrc_addr, new_ip_bytes, 4), 0);
+  EXPECT_EQ(memcmp(tun.routes[1].prefsrc_addr, new_ip_bytes, 4), 0);
+
+  // Post-handoff release of Donor-1 IP 10.53.3.20 preserves 10.53.4.20
+  ASSERT_EQ(nr_bap_tun_transition_ip_addr(&tun, "10.53.3.20", 24, "10.53.4.20", 24, false), 0);
+  EXPECT_EQ(tun.num_addrs, 1u);
+  EXPECT_EQ(memcmp(tun.addrs[0].addr, new_ip_bytes, 4), 0);
+
+  ASSERT_EQ(nr_bap_tun_del_host_route(&tun, "10.53.1.10"), 0);
+  EXPECT_EQ(tun.num_routes, 1u);
+
+  nr_bap_tun_destroy(&tun);
+  close(sv[1]);
+  nr_bap_entity_destroy(&bap);
+}
+
 } // namespace
 
 int main(int argc, char **argv)

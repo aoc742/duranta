@@ -16,6 +16,7 @@ extern "C" {
 
 #define NR_BAP_TUN_DEFAULT_IFNAME "oaibap0"
 #define NR_BAP_TUN_MAX_ADDRS 16U
+#define NR_BAP_TUN_MAX_ROUTES 16U
 
 typedef struct {
   bool is_ipv6;
@@ -25,6 +26,16 @@ typedef struct {
 } nr_bap_tun_addr_t;
 
 typedef struct {
+  bool is_ipv6;
+  uint8_t dst_addr[16];
+  uint8_t gw_addr[16];
+  uint8_t prefsrc_addr[16];
+  bool has_gw;
+  bool has_prefsrc;
+  bool valid;
+} nr_bap_tun_route_t;
+
+typedef struct {
   int fd;
   int stop_efd;
   char ifname[IFNAMSIZ];
@@ -32,8 +43,11 @@ typedef struct {
   pthread_t reader_thread;
   bool thread_started;
   volatile int running;
+  bool dry_run_no_netlink;
   nr_bap_tun_addr_t addrs[NR_BAP_TUN_MAX_ADDRS];
   size_t num_addrs;
+  nr_bap_tun_route_t routes[NR_BAP_TUN_MAX_ROUTES];
+  size_t num_routes;
   uint64_t rx_tun_packets;
   uint64_t tx_tun_packets;
   uint64_t tun_drop_errors;
@@ -65,6 +79,34 @@ int nr_bap_tun_add_ip_addr(nr_bap_tun_t *tun, const char *ip_str, uint8_t prefix
  * Remove an IPv4 or IPv6 address from oaibap0 via AF_NETLINK NETLINK_ROUTE RTM_DELADDR.
  */
 int nr_bap_tun_del_ip_addr(nr_bap_tun_t *tun, const char *ip_str, uint8_t prefix_len);
+
+/**
+ * Make-before-break IP transition on oaibap0: adds new_ip first, optionally preserves old_ip
+ * (keep_old = true) or gracefully removes old_ip (keep_old = false), without tearing down tun->fd.
+ */
+int nr_bap_tun_transition_ip_addr(nr_bap_tun_t *tun,
+                                  const char *old_ip,
+                                  uint8_t old_prefix,
+                                  const char *new_ip,
+                                  uint8_t new_prefix,
+                                  bool keep_old);
+
+/**
+ * Add or atomically replace a host route (/32 IPv4 or /128 IPv6) via oaibap0 toward gw_ip
+ * using AF_NETLINK NETLINK_ROUTE RTM_NEWROUTE (NLM_F_CREATE | NLM_F_REPLACE).
+ */
+int nr_bap_tun_replace_host_route(nr_bap_tun_t *tun, const char *dst_ip, const char *gw_ip);
+
+/**
+ * Update prefsrc on all existing host routes (/32 IPv4 or /128 IPv6) bound to oaibap0 so
+ * subsequent sockets/ASCONF packets select prefsrc_ip via RTM_NEWROUTE (NLM_F_REPLACE).
+ */
+int nr_bap_tun_update_host_routes_prefsrc(nr_bap_tun_t *tun, const char *prefsrc_ip);
+
+/**
+ * Remove a host route (/32 IPv4 or /128 IPv6) via oaibap0 using RTM_DELROUTE.
+ */
+int nr_bap_tun_del_host_route(nr_bap_tun_t *tun, const char *dst_ip);
 
 /**
  * Pure TX classification helper: validates IPv4/IPv6 packet and forwards into nr_bap_entity_handle_tx_sdu().

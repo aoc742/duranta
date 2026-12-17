@@ -86,6 +86,9 @@ typedef struct nr_iab_ip_addr_entry_s {
   long index;
   char ip_str[INET6_ADDRSTRLEN];
   uint8_t prefix_len;
+  bool is_ipv4;
+  uint32_t ipv4_be;
+  uint8_t usage_mask; /* bit0: f1_C, bit1: f1_U */
 } nr_iab_ip_addr_entry_t;
 
 typedef struct nr_iab_mt_ctx_s {
@@ -101,6 +104,9 @@ typedef struct nr_iab_mt_ctx_s {
   bool ipc_initialized;
   bool ipc_mt_ready_published;
   bool ipc_mt_update_pending;
+  bool ipc_hsna_pending;
+  bool has_last_sent_hsna_cfg;
+  bool iab_tdd_mac_cbs_registered;
   uint64_t bap_tick_ms;
   uint16_t local_bap_address;
   uint16_t donor_bap_address;
@@ -110,6 +116,35 @@ typedef struct nr_iab_mt_ctx_s {
   bool has_f1u_ipv4;
   uint32_t f1c_ipv4_be;
   uint32_t f1u_ipv4_be;
+  uint16_t f1u_donor_bap_address;
+  bool has_ai_rnti;
+  bool has_ai_ss_id;
+  bool has_ai_coreset_id;
+  uint16_t ai_rnti;
+  uint16_t dci_payload_size_iab;
+  uint8_t ai_field_width_bits;
+  uint8_t position_in_dci_ai;
+  int32_t ai_ss_id;
+  int32_t ai_coreset_id;
+  uint8_t ai_nrof_candidates[5];
+  uint16_t tdd_period_slots;
+  uint16_t tdd_num_slots;
+  struct {
+    bool configured;
+    uint8_t dir; /* 0=unset, 1=DL, 2=UL, 3=Flex */
+  } iab_mt_tdd_slots[160];
+  uint16_t num_ai_combs;
+  struct {
+    uint16_t comb_id;
+    uint8_t num_res;
+    uint8_t res[160];
+  } ai_combs[64];
+  iab_ipc_tdd_hsna_cfg_t pending_hsna_cfg;
+  iab_ipc_tdd_hsna_cfg_t last_sent_hsna_cfg;
+  uint32_t last_ta_ns;
+  uint16_t last_sfn;
+  uint8_t last_slot;
+  uint16_t last_t_delta_slots;
   char ipc_uds_path[IAB_IPC_UDS_PATH_MAX];
   nr_iab_bh_ch_map_t bh_ch_map[NR_RRC_MAX_BH_RLC_CH];
   nr_iab_resource_cfg_entry_t iab_resources[NR_RRC_MAX_IAB_RESOURCE_CFGS];

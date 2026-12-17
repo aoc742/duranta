@@ -58,6 +58,15 @@
 #include "NR_BH-RLC-ChannelConfig-r16.h"
 #include "NR_BH-LogicalChannelIdentity-r16.h"
 #include "NR_IAB-ResourceConfig-r17.h"
+#include "NR_ServingCellConfig.h"
+#include "NR_PDCCH-ServingCellConfig.h"
+#include "NR_AvailabilityIndicator-r16.h"
+#include "NR_AvailabilityCombinationsPerCell-r16.h"
+#include "NR_AvailabilityCombination-r16.h"
+#include "NR_TDD-UL-DL-ConfigDedicated-IAB-MT-r16.h"
+#include "NR_TDD-UL-DL-SlotConfig-IAB-MT-r16.h"
+#include "NR_SearchSpaceExt-r16.h"
+#include "NR_SlotFormatIndicator.h"
 #include "NR_RRCReconfiguration-v1540-IEs.h"
 #include "NR_RRCReconfiguration-v1560-IEs.h"
 #include "NR_RRCReconfiguration-v1610-IEs.h"
@@ -600,6 +609,16 @@ static void rrc_iab_ipc_du_ready_cb(void *ctx, const iab_ipc_du_ready_t *du_read
            (unsigned long long)du_ready->gnb_du_id,
            du_ready->du_bap_address,
            du_ready->status);
+  if (rrc->iab_ctx.ipc_initialized && rrc->iab_ctx.pending_hsna_cfg.num_entries > 0) {
+    if (nr_bap_ipc_send_hsna_cfg(&rrc->iab_ctx.ipc_srv, &rrc->iab_ctx.pending_hsna_cfg) == 0) {
+      rrc->iab_ctx.ipc_hsna_pending = false;
+      rrc->iab_ctx.last_sent_hsna_cfg = rrc->iab_ctx.pending_hsna_cfg;
+      rrc->iab_ctx.has_last_sent_hsna_cfg = true;
+      RRCLOG_I("IAB-MT: Emitted TDD_HSNA_CFG period=%u entries=%u (on DU_READY)\n",
+               rrc->iab_ctx.pending_hsna_cfg.period_slots,
+               rrc->iab_ctx.pending_hsna_cfg.num_entries);
+    }
+  }
 }
 
 static int rrc_iab_ipc_du_to_mt_pdu_cb(void *ctx,
@@ -626,10 +645,120 @@ static void rrc_iab_ipc_pre_bsr_cb(void *ctx, const iab_ipc_pre_bsr_trigger_t *t
   NR_UE_RRC_INST_t *rrc = (NR_UE_RRC_INST_t *)ctx;
   if (!rrc || !trig)
     return;
-  RRCLOG_D("IAB-MT: Received PRE_BSR_TRIGGER lcg=%u pending_bytes=%u delay_budget_ms=%u\n",
+  RRCLOG_I("IAB-MT: Received PRE_BSR_TRIGGER lcg=%u pending_bytes=%u delay_budget_ms=%u\n",
            trig->lcg_id,
            trig->pending_bytes,
            trig->delay_budget_ms);
+  NR_UE_MAC_INST_t *mac = get_mac_inst((module_id_t)rrc->ue_id);
+  if (!mac || trig->pending_bytes == 0u)
+    return;
+  uint32_t lcg_bytes[NR_MAX_IAB_LCGID] = {0};
+  const bool ext_lcg = mac->scheduling_info.iab_ext_lcg_enabled;
+  const size_t num_lcgs = ext_lcg ? NR_MAX_IAB_LCGID : NR_MAX_NUM_LCGID;
+  uint8_t lcg = trig->lcg_id;
+  if (lcg >= num_lcgs)
+    lcg = (uint8_t)(lcg % num_lcgs);
+  lcg_bytes[lcg] = trig->pending_bytes;
+  nr_ue_trigger_preemptive_bsr(mac, lcg_bytes, num_lcgs);
+  nr_ue_trigger_preemptive_bsr_sr(mac);
+}
+
+static void rrc_iab_mac_timing_delta_cb(module_id_t ue_id, uint16_t t_delta, void *ctx)
+{
+  NR_UE_RRC_INST_t *rrc = ctx ? (NR_UE_RRC_INST_t *)ctx : get_NR_UE_rrc_inst((instance_t)ue_id);
+  if (!rrc || !rrc->is_iab_mt)
+    return;
+  NR_UE_MAC_INST_t *mac = get_mac_inst(ue_id);
+  uint32_t scs = (mac && mac->current_DL_BWP) ? (uint32_t)mac->current_DL_BWP->scs : 1u;
+  if (scs > 3u)
+    scs = 1u;
+  const int64_t slot_ns = 1000000LL / (1LL << scs);
+  rrc->iab_ctx.last_t_delta_slots = t_delta;
+  iab_ipc_timing_sync_t sync = {0};
+  sync.t_delta_ns = (int64_t)(int16_t)t_delta * slot_ns;
+  sync.ta_ns = rrc->iab_ctx.last_ta_ns;
+  sync.sfn = rrc->iab_ctx.last_sfn;
+  sync.slot = rrc->iab_ctx.last_slot;
+  sync.clock_offset_ppm_q8 = 0;
+  if (rrc->iab_ctx.ipc_initialized) {
+    (void)nr_bap_ipc_send_timing_sync(&rrc->iab_ctx.ipc_srv, &sync);
+    RRCLOG_I("IAB-MT: Emitted TIMING_SYNC t_delta_ns=%lld ta_ns=%llu sfn=%u slot=%u\n",
+             (long long)sync.t_delta_ns,
+             (unsigned long long)sync.ta_ns,
+             sync.sfn,
+             sync.slot);
+  }
+}
+
+static void rrc_iab_mac_provided_gs_cb(module_id_t ue_id, const nr_mac_iab_guard_symbols_ce_t *gs, void *ctx)
+{
+  NR_UE_RRC_INST_t *rrc = ctx ? (NR_UE_RRC_INST_t *)ctx : get_NR_UE_rrc_inst((instance_t)ue_id);
+  if (!rrc || !rrc->is_iab_mt || !gs)
+    return;
+  RRCLOG_I("IAB-MT: Received Provided Guard Symbols cell=%u scs=%u gs=[%u,%u,%u,%u,%u,%u,%u,%u]\n",
+           gs->serving_cell_id,
+           gs->scs,
+           gs->nmb_gs[0],
+           gs->nmb_gs[1],
+           gs->nmb_gs[2],
+           gs->nmb_gs[3],
+           gs->nmb_gs[4],
+           gs->nmb_gs[5],
+           gs->nmb_gs[6],
+           gs->nmb_gs[7]);
+  if (rrc->iab_ctx.ipc_initialized) {
+    iab_ipc_timing_sync_t sync = {0};
+    sync.t_delta_ns = 0;
+    sync.ta_ns = rrc->iab_ctx.last_ta_ns;
+    sync.sfn = rrc->iab_ctx.last_sfn;
+    sync.slot = rrc->iab_ctx.last_slot;
+    (void)nr_bap_ipc_send_timing_sync(&rrc->iab_ctx.ipc_srv, &sync);
+    RRCLOG_I("IAB-MT: Emitted TIMING_SYNC t_delta_ns=0 (guard_symbols) cell=%u scs=%u\n",
+             gs->serving_cell_id,
+             gs->scs);
+  }
+}
+
+static void rrc_iab_mac_dci_2_5_cb(module_id_t ue_id,
+                                   uint8_t ai_idx,
+                                   uint16_t period_slots,
+                                   uint16_t num_entries,
+                                   const void *eff_slots_ptr,
+                                   void *ctx)
+{
+  NR_UE_RRC_INST_t *rrc = ctx ? (NR_UE_RRC_INST_t *)ctx : get_NR_UE_rrc_inst((instance_t)ue_id);
+  if (!rrc || !rrc->is_iab_mt || !eff_slots_ptr)
+    return;
+  const nr_ue_iab_tdd_slot_cfg_t *eff_slots = (const nr_ue_iab_tdd_slot_cfg_t *)eff_slots_ptr;
+  iab_ipc_tdd_hsna_cfg_t hsna = {0};
+  hsna.period_slots = period_slots;
+  uint16_t count = num_entries <= IAB_IPC_MAX_HSNA_SLOTS ? num_entries : IAB_IPC_MAX_HSNA_SLOTS;
+  hsna.num_entries = count;
+  for (uint16_t s = 0; s < count; s++) {
+    hsna.dl_type[s] = eff_slots[s].dl_type;
+    hsna.ul_type[s] = eff_slots[s].ul_type;
+    hsna.flex_type[s] = eff_slots[s].flex_type;
+  }
+  rrc->iab_ctx.pending_hsna_cfg = hsna;
+  if (rrc->iab_ctx.has_last_sent_hsna_cfg && !rrc->iab_ctx.ipc_hsna_pending
+      && memcmp(&rrc->iab_ctx.last_sent_hsna_cfg, &hsna, sizeof(hsna)) == 0) {
+    return;
+  }
+  if (rrc->iab_ctx.ipc_initialized) {
+    if (nr_bap_ipc_send_hsna_cfg(&rrc->iab_ctx.ipc_srv, &hsna) == 0) {
+      rrc->iab_ctx.ipc_hsna_pending = false;
+      rrc->iab_ctx.last_sent_hsna_cfg = hsna;
+      rrc->iab_ctx.has_last_sent_hsna_cfg = true;
+      RRCLOG_I("IAB-MT: Emitted TDD_HSNA_CFG period=%u entries=%u ai_idx=%u\n",
+               hsna.period_slots,
+               hsna.num_entries,
+               ai_idx);
+    } else {
+      rrc->iab_ctx.ipc_hsna_pending = true;
+    }
+  } else {
+    rrc->iab_ctx.ipc_hsna_pending = true;
+  }
 }
 
 static void rrc_iab_bap_ctrl_bh_rlf_ind_cb(void *ctx, uint16_t prior_hop)
@@ -839,7 +968,7 @@ static void nr_rrc_iab_maybe_publish_ipc(NR_UE_RRC_INST_t *rrc)
     return;
   if (!rrc->iab_ctx.bap_initialized || !rrc->iab_ctx.bap_address_configured)
     return;
-  if (!rrc->iab_ctx.has_f1c_ipv4 && !rrc->iab_ctx.has_f1u_ipv4)
+  if (!rrc->iab_ctx.ipc_mt_ready_published && !rrc->iab_ctx.has_f1c_ipv4 && !rrc->iab_ctx.has_f1u_ipv4)
     return;
 
   nr_rrc_iab_ensure_ipc_started(rrc);
@@ -860,7 +989,7 @@ static void nr_rrc_iab_maybe_publish_ipc(NR_UE_RRC_INST_t *rrc)
   ready.parent_bap_address = rrc->iab_ctx.peer_bap_address;
   ready.default_ul_path_id = def_ul_path;
   ready.default_ul_bh_rlc_ch = rrc->iab_ctx.default_ul_bh_rlc_ch;
-  ready.has_ipv4 = 1u;
+  ready.has_ipv4 = (rrc->iab_ctx.has_f1c_ipv4 || rrc->iab_ctx.has_f1u_ipv4) ? 1u : 0u;
   ready.f1c_ipv4_be = rrc->iab_ctx.has_f1c_ipv4 ? rrc->iab_ctx.f1c_ipv4_be : rrc->iab_ctx.f1u_ipv4_be;
   ready.f1u_ipv4_be = rrc->iab_ctx.has_f1u_ipv4 ? rrc->iab_ctx.f1u_ipv4_be : ready.f1c_ipv4_be;
   snprintf(ready.ifname,
@@ -885,6 +1014,16 @@ static void nr_rrc_iab_maybe_publish_ipc(NR_UE_RRC_INST_t *rrc)
              ready.parent_bap_address,
              ready.default_ul_bh_rlc_ch,
              rrc->iab_ctx.ipc_srv.shm_name);
+    if (rrc->iab_ctx.ipc_hsna_pending) {
+      if (nr_bap_ipc_send_hsna_cfg(&rrc->iab_ctx.ipc_srv, &rrc->iab_ctx.pending_hsna_cfg) == 0) {
+        rrc->iab_ctx.ipc_hsna_pending = false;
+        rrc->iab_ctx.last_sent_hsna_cfg = rrc->iab_ctx.pending_hsna_cfg;
+        rrc->iab_ctx.has_last_sent_hsna_cfg = true;
+        RRCLOG_I("IAB-MT: Emitted TDD_HSNA_CFG period=%u entries=%u\n",
+                 rrc->iab_ctx.pending_hsna_cfg.period_slots,
+                 rrc->iab_ctx.pending_hsna_cfg.num_entries);
+      }
+    }
   }
 }
 
@@ -1006,6 +1145,35 @@ void nr_rrc_iab_teardown(NR_UE_RRC_INST_t *rrc)
   rrc->iab_ctx.has_f1u_ipv4 = false;
   rrc->iab_ctx.f1c_ipv4_be = 0;
   rrc->iab_ctx.f1u_ipv4_be = 0;
+  rrc->iab_ctx.f1u_donor_bap_address = 0;
+  rrc->iab_ctx.ipc_hsna_pending = false;
+  rrc->iab_ctx.has_last_sent_hsna_cfg = false;
+  rrc->iab_ctx.iab_tdd_mac_cbs_registered = false;
+  rrc->iab_ctx.has_ai_rnti = false;
+  rrc->iab_ctx.has_ai_ss_id = false;
+  rrc->iab_ctx.has_ai_coreset_id = false;
+  rrc->iab_ctx.ai_rnti = 0;
+  rrc->iab_ctx.dci_payload_size_iab = 0;
+  rrc->iab_ctx.ai_field_width_bits = 0;
+  rrc->iab_ctx.position_in_dci_ai = 0;
+  rrc->iab_ctx.ai_ss_id = 0;
+  rrc->iab_ctx.ai_coreset_id = 0;
+  memset(rrc->iab_ctx.ai_nrof_candidates, 0, sizeof(rrc->iab_ctx.ai_nrof_candidates));
+  rrc->iab_ctx.tdd_period_slots = 0;
+  rrc->iab_ctx.tdd_num_slots = 0;
+  memset(rrc->iab_ctx.iab_mt_tdd_slots, 0, sizeof(rrc->iab_ctx.iab_mt_tdd_slots));
+  rrc->iab_ctx.num_ai_combs = 0;
+  memset(rrc->iab_ctx.ai_combs, 0, sizeof(rrc->iab_ctx.ai_combs));
+  memset(&rrc->iab_ctx.pending_hsna_cfg, 0, sizeof(rrc->iab_ctx.pending_hsna_cfg));
+  memset(&rrc->iab_ctx.last_sent_hsna_cfg, 0, sizeof(rrc->iab_ctx.last_sent_hsna_cfg));
+  rrc->iab_ctx.last_ta_ns = 0;
+  rrc->iab_ctx.last_sfn = 0;
+  rrc->iab_ctx.last_slot = 0;
+  rrc->iab_ctx.last_t_delta_slots = 0;
+  if (get_mac_inst((module_id_t)rrc->ue_id) != NULL) {
+    nr_ue_iab_tdd_cfg_req_t empty_tdd_cfg = {0};
+    nr_rrc_mac_config_req_iab_tdd((module_id_t)rrc->ue_id, &empty_tdd_cfg);
+  }
 }
 
 static void nr_rrc_send_sib1_to_mac(NR_UE_RRC_INST_t *rrc, NR_SIB1_t *sib1, bool can_start_ra, bool is_dedicatedSIB1)
@@ -1068,6 +1236,10 @@ bool nr_rrc_sib1_supports_iab(const NR_UE_RRC_INST_t *rrc,
     return true;
 
   if (rrc->is_miab_mt) {
+    if (sel_info->cellReservedForOperatorUse == NR_PLMN_IdentityInfo__cellReservedForOperatorUse_reserved
+        || sib1->cellAccessRelatedInfo.cellReservedForOtherUse != NULL) {
+      return false;
+    }
     return sel_info->ext3 != NULL && sel_info->ext3->mobileIAB_Support_r18 != NULL
            && *sel_info->ext3->mobileIAB_Support_r18 == NR_PLMN_IdentityInfo__ext3__mobileIAB_Support_r18_true;
   }
@@ -1851,7 +2023,13 @@ static void nr_rrc_process_iab_ip_config(NR_UE_RRC_INST_t *rrc,
     }
   }
 
+  const uint32_t msg_start_f1c = rrc->iab_ctx.f1c_ipv4_be;
+  const uint32_t msg_start_f1u = rrc->iab_ctx.f1u_ipv4_be;
+  const bool msg_had_f1c = rrc->iab_ctx.has_f1c_ipv4;
+  const bool msg_had_f1u = rrc->iab_ctx.has_f1u_ipv4;
+
   if (ip_list->iab_IP_AddressToReleaseList_r16) {
+    bool released_any = false;
     for (int i = 0; i < ip_list->iab_IP_AddressToReleaseList_r16->list.count; i++) {
       long rel_idx = *ip_list->iab_IP_AddressToReleaseList_r16->list.array[i];
       for (size_t k = 0; k < NR_BAP_TUN_MAX_ADDRS; k++) {
@@ -1862,7 +2040,39 @@ static void nr_rrc_process_iab_ip_config(NR_UE_RRC_INST_t *rrc,
                                          rrc->iab_ctx.ip_addrs[k].prefix_len);
           }
           memset(&rrc->iab_ctx.ip_addrs[k], 0, sizeof(rrc->iab_ctx.ip_addrs[k]));
+          released_any = true;
         }
+      }
+    }
+    if (released_any) {
+      const uint32_t old_f1c = rrc->iab_ctx.f1c_ipv4_be;
+      const uint32_t old_f1u = rrc->iab_ctx.f1u_ipv4_be;
+      const bool had_f1c = rrc->iab_ctx.has_f1c_ipv4;
+      const bool had_f1u = rrc->iab_ctx.has_f1u_ipv4;
+      rrc->iab_ctx.has_f1c_ipv4 = false;
+      rrc->iab_ctx.f1c_ipv4_be = 0;
+      rrc->iab_ctx.has_f1u_ipv4 = false;
+      rrc->iab_ctx.f1u_ipv4_be = 0;
+      for (size_t k = 0; k < NR_BAP_TUN_MAX_ADDRS; k++) {
+        const nr_iab_ip_addr_entry_t *ent = &rrc->iab_ctx.ip_addrs[k];
+        if (!ent->active || !ent->is_ipv4)
+          continue;
+        if ((ent->usage_mask & 0x01u) != 0u && !rrc->iab_ctx.has_f1c_ipv4) {
+          rrc->iab_ctx.has_f1c_ipv4 = true;
+          rrc->iab_ctx.f1c_ipv4_be = ent->ipv4_be;
+        }
+        if ((ent->usage_mask & 0x02u) != 0u && !rrc->iab_ctx.has_f1u_ipv4) {
+          rrc->iab_ctx.has_f1u_ipv4 = true;
+          rrc->iab_ctx.f1u_ipv4_be = ent->ipv4_be;
+        }
+      }
+      if (!rrc->iab_ctx.has_f1u_ipv4) {
+        rrc->iab_ctx.f1u_donor_bap_address = 0;
+      }
+      if (rrc->iab_ctx.ipc_mt_ready_published
+          && (had_f1c != rrc->iab_ctx.has_f1c_ipv4 || old_f1c != rrc->iab_ctx.f1c_ipv4_be
+              || had_f1u != rrc->iab_ctx.has_f1u_ipv4 || old_f1u != rrc->iab_ctx.f1u_ipv4_be)) {
+        rrc->iab_ctx.ipc_mt_update_pending = true;
       }
     }
   }
@@ -1880,6 +2090,9 @@ static void nr_rrc_process_iab_ip_config(NR_UE_RRC_INST_t *rrc,
       }
     }
 
+    bool set_f1c_this_msg = false;
+    bool set_f1u_this_msg = false;
+
     for (int i = 0; i < ip_list->iab_IP_AddressToAddModList_r16->list.count; i++) {
       const NR_IAB_IP_AddressConfiguration_r16_t *cfg = ip_list->iab_IP_AddressToAddModList_r16->list.array[i];
       if (!cfg || !cfg->iab_IP_Address_r16)
@@ -1888,6 +2101,7 @@ static void nr_rrc_process_iab_ip_config(NR_UE_RRC_INST_t *rrc,
       char ip_str[INET6_ADDRSTRLEN] = {0};
       uint8_t prefix_len = 24;
       bool valid_ip = false;
+      bool is_v6 = false;
 
       if (cfg->iab_IP_Address_r16->present == NR_IAB_IP_Address_r16_PR_iPv4_Address_r16
           && cfg->iab_IP_Address_r16->choice.iPv4_Address_r16.buf
@@ -1902,6 +2116,7 @@ static void nr_rrc_process_iab_ip_config(NR_UE_RRC_INST_t *rrc,
         if (inet_ntop(AF_INET6, cfg->iab_IP_Address_r16->choice.iPv6_Address_r16.buf, ip_str, sizeof(ip_str)) != NULL) {
           prefix_len = 64;
           valid_ip = true;
+          is_v6 = true;
         }
       } else if (cfg->iab_IP_Address_r16->present == NR_IAB_IP_Address_r16_PR_iPv6_Prefix_r16
                  && cfg->iab_IP_Address_r16->choice.iPv6_Prefix_r16.buf
@@ -1911,6 +2126,7 @@ static void nr_rrc_process_iab_ip_config(NR_UE_RRC_INST_t *rrc,
         if (inet_ntop(AF_INET6, v6, ip_str, sizeof(ip_str)) != NULL) {
           prefix_len = 64;
           valid_ip = true;
+          is_v6 = true;
         }
       }
 
@@ -1925,10 +2141,30 @@ static void nr_rrc_process_iab_ip_config(NR_UE_RRC_INST_t *rrc,
                prefix_len,
                usage);
 
+      char prev_ip[INET6_ADDRSTRLEN] = {0};
+      uint8_t prev_prefix = prefix_len;
+      for (size_t k = 0; k < NR_BAP_TUN_MAX_ADDRS; k++) {
+        if (rrc->iab_ctx.ip_addrs[k].active) {
+          bool k_v6 = (strchr(rrc->iab_ctx.ip_addrs[k].ip_str, ':') != NULL);
+          if (k_v6 == is_v6) {
+            snprintf(prev_ip, sizeof(prev_ip), "%s", rrc->iab_ctx.ip_addrs[k].ip_str);
+            prev_prefix = rrc->iab_ctx.ip_addrs[k].prefix_len;
+            break;
+          }
+        }
+      }
+
       if (rrc->iab_ctx.bap_tun_initialized) {
-        int add_rc = nr_bap_tun_add_ip_addr(&rrc->iab_ctx.bap_tun, ip_str, prefix_len);
+        int add_rc = nr_bap_tun_transition_ip_addr(&rrc->iab_ctx.bap_tun,
+                                                   prev_ip[0] ? prev_ip : NULL,
+                                                   prev_prefix,
+                                                   ip_str,
+                                                   prefix_len,
+                                                   true /* make-before-break: preserve old IP */);
         if (add_rc != 0 && add_rc != -EEXIST) {
-          RRCLOG_W("IAB-MT: nr_bap_tun_add_ip_addr(%s/%u) returned %d\n", ip_str, prefix_len, add_rc);
+          RRCLOG_W("IAB-MT: nr_bap_tun_transition_ip_addr(%s/%u) returned %d\n", ip_str, prefix_len, add_rc);
+        } else {
+          RRCLOG_I("IAB-MT: Configured oaibap0 IP %s/%u\n", ip_str, prefix_len);
         }
       }
 
@@ -1947,29 +2183,75 @@ static void nr_rrc_process_iab_ip_config(NR_UE_RRC_INST_t *rrc,
         rrc->iab_ctx.ip_addrs[ip_slot].index = cfg->iab_IP_AddressIndex_r16;
         snprintf(rrc->iab_ctx.ip_addrs[ip_slot].ip_str, sizeof(rrc->iab_ctx.ip_addrs[ip_slot].ip_str), "%s", ip_str);
         rrc->iab_ctx.ip_addrs[ip_slot].prefix_len = prefix_len;
+        rrc->iab_ctx.ip_addrs[ip_slot].is_ipv4 = !is_v6;
+        rrc->iab_ctx.ip_addrs[ip_slot].ipv4_be = 0;
+        rrc->iab_ctx.ip_addrs[ip_slot].usage_mask =
+            (usage_present && usage == NR_IAB_IP_Usage_r16_f1_C)
+                ? 0x01u
+                : ((usage_present && usage == NR_IAB_IP_Usage_r16_f1_U) ? 0x02u : 0x03u);
       }
 
       if (cfg->iab_IP_Address_r16->present == NR_IAB_IP_Address_r16_PR_iPv4_Address_r16) {
         uint32_t ipv4_be = 0;
         memcpy(&ipv4_be, cfg->iab_IP_Address_r16->choice.iPv4_Address_r16.buf, 4);
+        if (ip_slot >= 0) {
+          rrc->iab_ctx.ip_addrs[ip_slot].ipv4_be = ipv4_be;
+        }
+        const uint32_t old_f1c = rrc->iab_ctx.f1c_ipv4_be;
+        const uint32_t old_f1u = rrc->iab_ctx.f1u_ipv4_be;
+        const bool had_f1c = rrc->iab_ctx.has_f1c_ipv4;
+        const bool had_f1u = rrc->iab_ctx.has_f1u_ipv4;
+        const uint16_t entry_donor =
+            cfg->iab_donor_DU_BAP_Address_r16 ? nr_rrc_extract_bap_address(cfg->iab_donor_DU_BAP_Address_r16) : 0u;
+        const uint16_t effective_donor = (entry_donor != 0u) ? entry_donor : rrc->iab_ctx.donor_bap_address;
+        const bool donor_changed = (entry_donor != 0u && entry_donor != rrc->iab_ctx.donor_bap_address);
         if (usage_present && usage == NR_IAB_IP_Usage_r16_f1_C) {
+          const uint32_t new_prefix = ntohl(ipv4_be) & 0xFFFFFF00u;
+          const bool f1c_prefix_changed = (had_f1c && ((ntohl(old_f1c) & 0xFFFFFF00u) != new_prefix));
+          const bool f1u_prefix_changed = (had_f1u && ((ntohl(old_f1u) & 0xFFFFFF00u) != new_prefix));
+          const bool f1u_donor_stale =
+              (rrc->iab_ctx.f1u_donor_bap_address != 0u && effective_donor != 0u
+               && effective_donor != rrc->iab_ctx.f1u_donor_bap_address);
           rrc->iab_ctx.f1c_ipv4_be = ipv4_be;
           rrc->iab_ctx.has_f1c_ipv4 = true;
+          set_f1c_this_msg = true;
+          if (!set_f1u_this_msg && had_f1u
+              && (donor_changed || f1u_donor_stale || f1c_prefix_changed || f1u_prefix_changed)) {
+            /* Clear stale prior-donor F1-U IPv4 unless this message also configures f1_U, so MT_UPDATE uses the new IP. */
+            rrc->iab_ctx.has_f1u_ipv4 = false;
+            rrc->iab_ctx.f1u_ipv4_be = 0;
+            rrc->iab_ctx.f1u_donor_bap_address = 0;
+          }
         } else if (usage_present && usage == NR_IAB_IP_Usage_r16_f1_U) {
           rrc->iab_ctx.f1u_ipv4_be = ipv4_be;
           rrc->iab_ctx.has_f1u_ipv4 = true;
-        } else if (!usage_present || usage == NR_IAB_IP_Usage_r16_spare) {
-          if (!rrc->iab_ctx.has_f1c_ipv4) {
+          rrc->iab_ctx.f1u_donor_bap_address = effective_donor;
+          set_f1u_this_msg = true;
+        } else {
+          if (!set_f1c_this_msg) {
             rrc->iab_ctx.f1c_ipv4_be = ipv4_be;
             rrc->iab_ctx.has_f1c_ipv4 = true;
+            set_f1c_this_msg = true;
           }
-          if (!rrc->iab_ctx.has_f1u_ipv4) {
+          if (!set_f1u_this_msg) {
             rrc->iab_ctx.f1u_ipv4_be = ipv4_be;
             rrc->iab_ctx.has_f1u_ipv4 = true;
+            rrc->iab_ctx.f1u_donor_bap_address = effective_donor;
+            set_f1u_this_msg = true;
           }
         }
+        if (rrc->iab_ctx.ipc_mt_ready_published
+            && ((had_f1c && rrc->iab_ctx.f1c_ipv4_be != old_f1c)
+                || (had_f1u && rrc->iab_ctx.f1u_ipv4_be != old_f1u)
+                || (!had_f1c && rrc->iab_ctx.has_f1c_ipv4)
+                || (!had_f1u && rrc->iab_ctx.has_f1u_ipv4))) {
+          rrc->iab_ctx.ipc_mt_update_pending = true;
+        }
         if (cfg->iab_donor_DU_BAP_Address_r16) {
-          rrc->iab_ctx.donor_bap_address = nr_rrc_extract_bap_address(cfg->iab_donor_DU_BAP_Address_r16);
+          if (rrc->iab_ctx.ipc_mt_ready_published && entry_donor != rrc->iab_ctx.donor_bap_address) {
+            rrc->iab_ctx.ipc_mt_update_pending = true;
+          }
+          rrc->iab_ctx.donor_bap_address = entry_donor;
         }
       }
 
@@ -1986,6 +2268,16 @@ static void nr_rrc_process_iab_ip_config(NR_UE_RRC_INST_t *rrc,
         tmap.egress_ch = rrc->iab_ctx.bap_entity.cfg.default_ul_bh_rlc_ch;
         (void)nr_bap_entity_add_traffic_map_ip(&rrc->iab_ctx.bap_entity, &tmap);
       }
+    }
+  }
+
+  const uint32_t prev_eff_ipv4 = msg_had_f1c ? msg_start_f1c : (msg_had_f1u ? msg_start_f1u : 0u);
+  const uint32_t new_eff_ipv4 =
+      rrc->iab_ctx.has_f1c_ipv4 ? rrc->iab_ctx.f1c_ipv4_be : (rrc->iab_ctx.has_f1u_ipv4 ? rrc->iab_ctx.f1u_ipv4_be : 0u);
+  if (rrc->iab_ctx.bap_tun_initialized && prev_eff_ipv4 != 0u && new_eff_ipv4 != 0u && new_eff_ipv4 != prev_eff_ipv4) {
+    char eff_ip_str[INET_ADDRSTRLEN] = {0};
+    if (inet_ntop(AF_INET, &new_eff_ipv4, eff_ip_str, sizeof(eff_ip_str)) != NULL) {
+      (void)nr_bap_tun_update_host_routes_prefsrc(&rrc->iab_ctx.bap_tun, eff_ip_str);
     }
   }
 }
@@ -2169,6 +2461,312 @@ static void nr_rrc_manage_iab_cellgroup_ext(NR_UE_RRC_INST_t *rrc, const NR_Cell
         RRCLOG_I("IAB-MT: Stored IAB-ResourceConfig-r17 id=%u (slots=%zu)\n",
                  res_id,
                  rrc->iab_ctx.iab_resources[slot].num_slots);
+      }
+    }
+  }
+
+  /* Part A (REQ-IAB-TDD-001): parse tdd-UL-DL-ConfigurationDedicated-IAB-MT-r16,
+   * AvailabilityIndicator-r16 (or SlotFormatIndicator), SearchSpaceExt-r16 (DCI 2_5),
+   * combine with IAB-ResourceConfig-r17, push to MAC, and emit TDD_HSNA_CFG (Msg 4). */
+  if (rrc->is_iab_mt) {
+    if (!rrc->iab_ctx.iab_tdd_mac_cbs_registered) {
+      nr_rrc_mac_set_iab_callbacks((module_id_t)rrc->ue_id,
+                                   rrc_iab_mac_timing_delta_cb,
+                                   rrc_iab_mac_provided_gs_cb,
+                                   rrc_iab_mac_dci_2_5_cb,
+                                   rrc);
+      rrc->iab_ctx.iab_tdd_mac_cbs_registered = true;
+    }
+
+    bool updated_tdd = false;
+    const NR_ServingCellConfig_t *scd =
+        (cgConfig->spCellConfig && cgConfig->spCellConfig->spCellConfigDedicated)
+            ? cgConfig->spCellConfig->spCellConfigDedicated
+            : NULL;
+
+    if (scd && scd->ext2 && scd->ext2->tdd_UL_DL_ConfigurationDedicated_IAB_MT_r16) {
+      const NR_TDD_UL_DL_ConfigDedicated_IAB_MT_r16_t *tdd_mt = scd->ext2->tdd_UL_DL_ConfigurationDedicated_IAB_MT_r16;
+      if (tdd_mt->slotSpecificConfigurationsToReleaseList_IAB_MT_r16) {
+        for (int i = 0; i < tdd_mt->slotSpecificConfigurationsToReleaseList_IAB_MT_r16->list.count; i++) {
+          long sidx = *tdd_mt->slotSpecificConfigurationsToReleaseList_IAB_MT_r16->list.array[i];
+          if (sidx >= 0 && sidx < 160) {
+            rrc->iab_ctx.iab_mt_tdd_slots[sidx].configured = false;
+            rrc->iab_ctx.iab_mt_tdd_slots[sidx].dir = 0;
+            updated_tdd = true;
+          }
+        }
+      }
+      if (tdd_mt->slotSpecificConfigurationsToAddModList_IAB_MT_r16) {
+        for (int i = 0; i < tdd_mt->slotSpecificConfigurationsToAddModList_IAB_MT_r16->list.count; i++) {
+          const NR_TDD_UL_DL_SlotConfig_IAB_MT_r16_t *sc =
+              tdd_mt->slotSpecificConfigurationsToAddModList_IAB_MT_r16->list.array[i];
+          if (!sc || sc->slotIndex_r16 < 0 || sc->slotIndex_r16 >= 160)
+            continue;
+          uint16_t sidx = (uint16_t)sc->slotIndex_r16;
+          uint8_t dir = 3; /* Flex default */
+          if (sc->symbols_IAB_MT_r16.present == NR_TDD_UL_DL_SlotConfig_IAB_MT_r16__symbols_IAB_MT_r16_PR_allDownlink_r16) {
+            dir = 1;
+          } else if (sc->symbols_IAB_MT_r16.present
+                     == NR_TDD_UL_DL_SlotConfig_IAB_MT_r16__symbols_IAB_MT_r16_PR_allUplink_r16) {
+            dir = 2;
+          } else {
+            dir = 3;
+          }
+          rrc->iab_ctx.iab_mt_tdd_slots[sidx].configured = true;
+          rrc->iab_ctx.iab_mt_tdd_slots[sidx].dir = dir;
+          if (sidx + 1u > rrc->iab_ctx.tdd_num_slots)
+            rrc->iab_ctx.tdd_num_slots = (uint16_t)(sidx + 1u);
+          updated_tdd = true;
+        }
+      }
+    }
+
+    if (scd && scd->pdcch_ServingCellConfig
+        && scd->pdcch_ServingCellConfig->present == NR_SetupRelease_PDCCH_ServingCellConfig_PR_setup
+        && scd->pdcch_ServingCellConfig->choice.setup) {
+      const NR_PDCCH_ServingCellConfig_t *pdcch_sc = scd->pdcch_ServingCellConfig->choice.setup;
+      if (pdcch_sc->ext1 && pdcch_sc->ext1->availabilityIndicator_r16) {
+        if (pdcch_sc->ext1->availabilityIndicator_r16->present == NR_SetupRelease_AvailabilityIndicator_r16_PR_release) {
+          rrc->iab_ctx.has_ai_rnti = false;
+          rrc->iab_ctx.ai_rnti = 0;
+          rrc->iab_ctx.num_ai_combs = 0;
+          updated_tdd = true;
+        } else if (pdcch_sc->ext1->availabilityIndicator_r16->present == NR_SetupRelease_AvailabilityIndicator_r16_PR_setup
+                   && pdcch_sc->ext1->availabilityIndicator_r16->choice.setup) {
+          const NR_AvailabilityIndicator_r16_t *ai = pdcch_sc->ext1->availabilityIndicator_r16->choice.setup;
+          rrc->iab_ctx.has_ai_rnti = true;
+          rrc->iab_ctx.ai_rnti = (uint16_t)ai->ai_RNTI_r16;
+          rrc->iab_ctx.dci_payload_size_iab = (uint16_t)ai->dci_PayloadSizeAI_r16;
+          rrc->iab_ctx.ai_field_width_bits = 4;
+          rrc->iab_ctx.position_in_dci_ai = 0;
+          rrc->iab_ctx.num_ai_combs = 0;
+          if (ai->availableCombToAddModList_r16 && ai->availableCombToAddModList_r16->list.count > 0) {
+            const NR_AvailabilityCombinationsPerCell_r16_t *cell = ai->availableCombToAddModList_r16->list.array[0];
+            if (cell) {
+              if (cell->positionInDCI_AI_r16)
+                rrc->iab_ctx.position_in_dci_ai = (uint8_t)*cell->positionInDCI_AI_r16;
+              uint16_t max_comb_id = 0;
+              for (int c = 0; c < cell->availabilityCombinations_r16.list.count && c < 64; c++) {
+                const NR_AvailabilityCombination_r16_t *comb = cell->availabilityCombinations_r16.list.array[c];
+                if (!comb)
+                  continue;
+                uint16_t idx = rrc->iab_ctx.num_ai_combs++;
+                rrc->iab_ctx.ai_combs[idx].comb_id = (uint16_t)comb->availabilityCombinationId_r16;
+                if (rrc->iab_ctx.ai_combs[idx].comb_id > max_comb_id)
+                  max_comb_id = rrc->iab_ctx.ai_combs[idx].comb_id;
+                uint8_t nres = (uint8_t)(comb->resourceAvailability_r16.list.count <= 160
+                                             ? comb->resourceAvailability_r16.list.count
+                                             : 160);
+                rrc->iab_ctx.ai_combs[idx].num_res = nres;
+                for (uint8_t r = 0; r < nres; r++)
+                  rrc->iab_ctx.ai_combs[idx].res[r] = (uint8_t)*comb->resourceAvailability_r16.list.array[r];
+              }
+              if (max_comb_id >= 16u) {
+                uint8_t w = 1;
+                while (((1u << w) - 1u) < max_comb_id && w < 8u)
+                  w++;
+                rrc->iab_ctx.ai_field_width_bits = w;
+              }
+            }
+          }
+          updated_tdd = true;
+        }
+      } else if (pdcch_sc->slotFormatIndicator
+                 && pdcch_sc->slotFormatIndicator->present == NR_SetupRelease_SlotFormatIndicator_PR_setup
+                 && pdcch_sc->slotFormatIndicator->choice.setup) {
+        const NR_SlotFormatIndicator_t *sfi = pdcch_sc->slotFormatIndicator->choice.setup;
+        rrc->iab_ctx.has_ai_rnti = true;
+        rrc->iab_ctx.ai_rnti = (uint16_t)sfi->sfi_RNTI;
+        rrc->iab_ctx.dci_payload_size_iab = (uint16_t)sfi->dci_PayloadSize;
+        if (rrc->iab_ctx.ai_field_width_bits == 0)
+          rrc->iab_ctx.ai_field_width_bits = 4;
+        updated_tdd = true;
+      }
+    }
+
+    if (scd) {
+      const NR_PDCCH_Config_t *pdcch_cfgs[8] = {0};
+      int n_pdcch = 0;
+      if (scd->initialDownlinkBWP && scd->initialDownlinkBWP->pdcch_Config
+          && scd->initialDownlinkBWP->pdcch_Config->present == NR_SetupRelease_PDCCH_Config_PR_setup) {
+        pdcch_cfgs[n_pdcch++] = scd->initialDownlinkBWP->pdcch_Config->choice.setup;
+      }
+      if (scd->downlinkBWP_ToAddModList) {
+        for (int b = 0; b < scd->downlinkBWP_ToAddModList->list.count && n_pdcch < 8; b++) {
+          const NR_BWP_Downlink_t *bwp = scd->downlinkBWP_ToAddModList->list.array[b];
+          if (bwp && bwp->bwp_Dedicated && bwp->bwp_Dedicated->pdcch_Config
+              && bwp->bwp_Dedicated->pdcch_Config->present == NR_SetupRelease_PDCCH_Config_PR_setup) {
+            pdcch_cfgs[n_pdcch++] = bwp->bwp_Dedicated->pdcch_Config->choice.setup;
+          }
+        }
+      }
+      for (int p = 0; p < n_pdcch; p++) {
+        const NR_PDCCH_Config_t *pc = pdcch_cfgs[p];
+        if (pc && pc->ext1 && pc->ext1->searchSpacesToAddModListExt_r16 && pc->searchSpacesToAddModList) {
+          for (int s = 0; s < pc->ext1->searchSpacesToAddModListExt_r16->list.count; s++) {
+            const NR_SearchSpaceExt_r16_t *sse = pc->ext1->searchSpacesToAddModListExt_r16->list.array[s];
+            if (!sse || !sse->searchSpaceType_r16 || !sse->searchSpaceType_r16->common_r16.dci_Format2_5_r16)
+              continue;
+
+            const NR_SearchSpace_t *matched_ss = NULL;
+            for (int m = 0; m < pc->searchSpacesToAddModList->list.count; m++) {
+              const NR_SearchSpace_t *cand_ss = pc->searchSpacesToAddModList->list.array[m];
+              if (cand_ss && cand_ss->searchSpaceType == NULL) {
+                matched_ss = cand_ss;
+                break;
+              }
+            }
+            if (!matched_ss && s < pc->searchSpacesToAddModList->list.count)
+              matched_ss = pc->searchSpacesToAddModList->list.array[s];
+
+            if (matched_ss) {
+              rrc->iab_ctx.has_ai_ss_id = true;
+              rrc->iab_ctx.ai_ss_id = (int32_t)matched_ss->searchSpaceId;
+            }
+            if (sse->controlResourceSetId_r16) {
+              rrc->iab_ctx.has_ai_coreset_id = true;
+              rrc->iab_ctx.ai_coreset_id = (int32_t)*sse->controlResourceSetId_r16;
+            }
+            const struct NR_SearchSpaceExt_r16__searchSpaceType_r16__common_r16__dci_Format2_5_r16__nrofCandidates_IAB_r16 *nc =
+                &sse->searchSpaceType_r16->common_r16.dci_Format2_5_r16->nrofCandidates_IAB_r16;
+            memset(rrc->iab_ctx.ai_nrof_candidates, 0, sizeof(rrc->iab_ctx.ai_nrof_candidates));
+            if (nc->aggregationLevel1_r16)
+              rrc->iab_ctx.ai_nrof_candidates[0] = (*nc->aggregationLevel1_r16 == 0) ? 1u : 2u;
+            if (nc->aggregationLevel2_r16)
+              rrc->iab_ctx.ai_nrof_candidates[1] = (*nc->aggregationLevel2_r16 == 0) ? 1u : 2u;
+            if (nc->aggregationLevel4_r16)
+              rrc->iab_ctx.ai_nrof_candidates[2] = (*nc->aggregationLevel4_r16 == 0) ? 1u : 2u;
+            if (nc->aggregationLevel8_r16)
+              rrc->iab_ctx.ai_nrof_candidates[3] = (*nc->aggregationLevel8_r16 == 0) ? 1u : 2u;
+            if (nc->aggregationLevel16_r16)
+              rrc->iab_ctx.ai_nrof_candidates[4] = (*nc->aggregationLevel16_r16 == 0) ? 1u : 2u;
+            updated_tdd = true;
+            break;
+          }
+        }
+      }
+    }
+
+    if (cgConfig->ext4 && cgConfig->ext4->iab_ResourceConfigToAddModList_r17)
+      updated_tdd = true;
+
+    bool has_res_list = false;
+    bool in_res_cfg[160] = {false};
+    uint16_t period_slots = 0;
+    for (int k = 0; k < NR_RRC_MAX_IAB_RESOURCE_CFGS; k++) {
+      const nr_iab_resource_cfg_entry_t *rcfg = &rrc->iab_ctx.iab_resources[k];
+      if (!rcfg->active)
+        continue;
+      if (rcfg->has_periodicity && period_slots == 0) {
+        static const uint16_t p_x2_ms[] = {1, 0, 2, 0, 4, 5, 10, 20, 40, 80, 160, 320};
+        uint32_t scs = rcfg->has_scs ? (uint32_t)rcfg->scs : 1u;
+        if (scs > 3u)
+          scs = 1u;
+        if (rcfg->periodicity_slot_list >= 0 && rcfg->periodicity_slot_list < 12) {
+          uint32_t x2 = p_x2_ms[rcfg->periodicity_slot_list];
+          if (x2 > 0)
+            period_slots = (uint16_t)((x2 * (1u << scs)) / 2u);
+        }
+      }
+      if (rcfg->num_slots > 0 && rcfg->slots != NULL) {
+        has_res_list = true;
+        for (size_t s = 0; s < rcfg->num_slots; s++) {
+          long sidx = rcfg->slots[s];
+          if (sidx >= 0 && sidx < 160)
+            in_res_cfg[sidx] = true;
+        }
+      }
+    }
+
+    if (updated_tdd && (rrc->iab_ctx.has_ai_rnti || rrc->iab_ctx.tdd_num_slots > 0 || has_res_list)) {
+      if (period_slots == 0) {
+        if (rrc->iab_ctx.tdd_period_slots > 0)
+          period_slots = rrc->iab_ctx.tdd_period_slots;
+        else if (rrc->iab_ctx.tdd_num_slots > 0)
+          period_slots = rrc->iab_ctx.tdd_num_slots <= 20u ? 20u : rrc->iab_ctx.tdd_num_slots;
+        else
+          period_slots = 20u;
+      }
+      if (period_slots > NR_UE_IAB_MAX_TDD_SLOTS)
+        period_slots = NR_UE_IAB_MAX_TDD_SLOTS;
+      rrc->iab_ctx.tdd_period_slots = period_slots;
+
+      nr_ue_iab_tdd_cfg_req_t mac_cfg = {0};
+      iab_ipc_tdd_hsna_cfg_t hsna = {0};
+      mac_cfg.configured = true;
+      mac_cfg.ai_rnti = rrc->iab_ctx.has_ai_rnti ? rrc->iab_ctx.ai_rnti : 0u;
+      mac_cfg.dci_payload_size_iab = rrc->iab_ctx.dci_payload_size_iab;
+      mac_cfg.ai_field_width_bits = rrc->iab_ctx.ai_field_width_bits ? rrc->iab_ctx.ai_field_width_bits : 4u;
+      mac_cfg.position_in_dci_ai = rrc->iab_ctx.position_in_dci_ai;
+      mac_cfg.ai_ss_id = rrc->iab_ctx.has_ai_ss_id ? rrc->iab_ctx.ai_ss_id : -1;
+      mac_cfg.ai_coreset_id = rrc->iab_ctx.has_ai_coreset_id ? rrc->iab_ctx.ai_coreset_id : -1;
+      memcpy(mac_cfg.ai_nrof_candidates, rrc->iab_ctx.ai_nrof_candidates, sizeof(mac_cfg.ai_nrof_candidates));
+      mac_cfg.period_slots = period_slots;
+      mac_cfg.num_slots = period_slots;
+      mac_cfg.num_ai_combs = rrc->iab_ctx.num_ai_combs;
+      for (uint16_t c = 0; c < mac_cfg.num_ai_combs && c < NR_UE_IAB_MAX_AI_COMBS; c++) {
+        mac_cfg.ai_combs[c].availability_comb_id = rrc->iab_ctx.ai_combs[c].comb_id;
+        mac_cfg.ai_combs[c].num_res_availability = rrc->iab_ctx.ai_combs[c].num_res;
+        if (rrc->iab_ctx.ai_combs[c].num_res > 0)
+          memcpy(mac_cfg.ai_combs[c].res_availability, rrc->iab_ctx.ai_combs[c].res, rrc->iab_ctx.ai_combs[c].num_res);
+      }
+
+      hsna.period_slots = period_slots;
+      hsna.num_entries = period_slots <= IAB_IPC_MAX_HSNA_SLOTS ? period_slots : IAB_IPC_MAX_HSNA_SLOTS;
+
+      for (uint16_t s = 0; s < period_slots; s++) {
+        uint8_t dl = NR_UE_IAB_RES_HARD;
+        uint8_t ul = NR_UE_IAB_RES_HARD;
+        uint8_t flex = NR_UE_IAB_RES_HARD;
+        if (has_res_list && !in_res_cfg[s]) {
+          dl = NR_UE_IAB_RES_NA;
+          ul = NR_UE_IAB_RES_NA;
+          flex = NR_UE_IAB_RES_NA;
+        } else if (rrc->iab_ctx.iab_mt_tdd_slots[s].configured) {
+          uint8_t dir = rrc->iab_ctx.iab_mt_tdd_slots[s].dir;
+          if (dir == 1u) { /* MT allDownlink -> DU UL NA, DL Hard/Soft */
+            dl = rrc->iab_ctx.has_ai_rnti ? NR_UE_IAB_RES_SOFT : NR_UE_IAB_RES_HARD;
+            ul = NR_UE_IAB_RES_NA;
+            flex = NR_UE_IAB_RES_NA;
+          } else if (dir == 2u) { /* MT allUplink -> DU DL NA, UL Hard/Soft */
+            dl = NR_UE_IAB_RES_NA;
+            ul = rrc->iab_ctx.has_ai_rnti ? NR_UE_IAB_RES_SOFT : NR_UE_IAB_RES_HARD;
+            flex = NR_UE_IAB_RES_NA;
+          } else { /* MT Flex */
+            dl = NR_UE_IAB_RES_SOFT;
+            ul = NR_UE_IAB_RES_SOFT;
+            flex = NR_UE_IAB_RES_SOFT;
+          }
+        } else if (has_res_list && in_res_cfg[s] && rrc->iab_ctx.has_ai_rnti) {
+          dl = NR_UE_IAB_RES_SOFT;
+          ul = NR_UE_IAB_RES_SOFT;
+          flex = NR_UE_IAB_RES_SOFT;
+        }
+        mac_cfg.slots[s].slot_idx = s;
+        mac_cfg.slots[s].dl_type = dl;
+        mac_cfg.slots[s].ul_type = ul;
+        mac_cfg.slots[s].flex_type = flex;
+        if (s < hsna.num_entries) {
+          hsna.dl_type[s] = dl;
+          hsna.ul_type[s] = ul;
+          hsna.flex_type[s] = flex;
+        }
+      }
+
+      nr_rrc_mac_config_req_iab_tdd((module_id_t)rrc->ue_id, &mac_cfg);
+      rrc->iab_ctx.pending_hsna_cfg = hsna;
+      rrc->iab_ctx.has_last_sent_hsna_cfg = false;
+      if (rrc->iab_ctx.ipc_initialized) {
+        if (nr_bap_ipc_send_hsna_cfg(&rrc->iab_ctx.ipc_srv, &hsna) == 0) {
+          rrc->iab_ctx.ipc_hsna_pending = false;
+          rrc->iab_ctx.last_sent_hsna_cfg = hsna;
+          rrc->iab_ctx.has_last_sent_hsna_cfg = true;
+          RRCLOG_I("IAB-MT: Emitted TDD_HSNA_CFG period=%u entries=%u\n", hsna.period_slots, hsna.num_entries);
+        } else {
+          rrc->iab_ctx.ipc_hsna_pending = true;
+        }
+      } else {
+        rrc->iab_ctx.ipc_hsna_pending = true;
       }
     }
   }
