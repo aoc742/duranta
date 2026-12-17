@@ -234,6 +234,102 @@ TEST(NrBapIpsecTest, SpiBaseBelow256UnclampedAndLoopbackZeroIpRejected)
   EXPECT_LT(nr_bap_ipsec_install(&st, iab_ip, iab_ip), 0);
 }
 
+TEST(NrBapIpsecTest, MultiPathNonDestructiveAddPath)
+{
+  nr_bap_ipsec_config_t cfg = {};
+  cfg.enabled = true;
+  cfg.dry_run_no_netlink = true;
+  cfg.spi_base = 1000u;
+  snprintf(cfg.backend, sizeof(cfg.backend), "xfrm");
+  snprintf(cfg.psk_hex, sizeof(cfg.psk_hex), "%s", kTestPskHex);
+  snprintf(cfg.cu_cp_addr, sizeof(cfg.cu_cp_addr), "10.53.1.10");
+  snprintf(cfg.cu_up_addr, sizeof(cfg.cu_up_addr), "10.53.2.11");
+
+  uint32_t mcg_ip = 0, scg_ip = 0, extra_ip = 0;
+  ASSERT_EQ(inet_pton(AF_INET, "10.53.3.10", &mcg_ip), 1);
+  ASSERT_EQ(inet_pton(AF_INET, "10.53.4.10", &scg_ip), 1);
+  ASSERT_EQ(inet_pton(AF_INET, "10.53.5.10", &extra_ip), 1);
+
+  nr_bap_ipsec_state_t st;
+  nr_bap_ipsec_init(&st, &cfg);
+  ASSERT_EQ(nr_bap_ipsec_install(&st, mcg_ip, mcg_ip), 0);
+  ASSERT_EQ(st.num_installed, 4u);
+
+  nr_bap_ipsec_installed_entry_t saved_mcg[4] = {};
+  memcpy(saved_mcg, st.entries, sizeof(saved_mcg));
+
+  // Adding SCG path appends 4 SAs/SPDs cleanly without flushing MCG entries[0..3] or clobbering active_f1*
+  EXPECT_TRUE(nr_bap_ipsec_has_path(&st, mcg_ip, mcg_ip));
+  EXPECT_FALSE(nr_bap_ipsec_has_path(&st, scg_ip, scg_ip));
+  ASSERT_EQ(nr_bap_ipsec_add_path(&st, scg_ip, scg_ip), 0);
+  EXPECT_EQ(st.num_installed, 8u);
+  EXPECT_EQ(st.active_f1c_ipv4_be, mcg_ip);
+  EXPECT_EQ(st.active_f1u_ipv4_be, mcg_ip);
+  EXPECT_TRUE(nr_bap_ipsec_has_path(&st, mcg_ip, mcg_ip));
+  EXPECT_TRUE(nr_bap_ipsec_has_path(&st, scg_ip, scg_ip));
+  EXPECT_EQ(memcmp(st.entries, saved_mcg, sizeof(saved_mcg)), 0);
+  EXPECT_EQ(st.entries[4].src_ipv4_be, scg_ip);
+  EXPECT_NE(st.entries[4].spi, st.entries[0].spi);
+
+  // Idempotent on repeat call for already-installed MCG or SCG IPs
+  ASSERT_EQ(nr_bap_ipsec_add_path(&st, mcg_ip, mcg_ip), 0);
+  ASSERT_EQ(nr_bap_ipsec_add_path(&st, scg_ip, scg_ip), 0);
+  EXPECT_EQ(st.num_installed, 8u);
+
+  // Supports additional paths up to NR_BAP_IPSEC_MAX_ENTRIES (16u)
+  ASSERT_EQ(nr_bap_ipsec_add_path(&st, extra_ip, extra_ip), 0);
+  EXPECT_EQ(st.num_installed, 12u);
+  EXPECT_EQ(memcmp(st.entries, saved_mcg, sizeof(saved_mcg)), 0);
+  EXPECT_LE(st.num_installed, NR_BAP_IPSEC_MAX_ENTRIES);
+
+  EXPECT_EQ(nr_bap_ipsec_flush(&st), 0);
+  EXPECT_EQ(st.num_installed, 0u);
+}
+
+TEST(NrBapIpsecTest, RemovePathPreservesMcgAndPreventsLeakAcrossCycles)
+{
+  nr_bap_ipsec_config_t cfg = {};
+  cfg.enabled = true;
+  cfg.dry_run_no_netlink = true;
+  cfg.spi_base = 2000u;
+  snprintf(cfg.backend, sizeof(cfg.backend), "xfrm");
+  snprintf(cfg.psk_hex, sizeof(cfg.psk_hex), "%s", kTestPskHex);
+  snprintf(cfg.cu_cp_addr, sizeof(cfg.cu_cp_addr), "10.53.1.10");
+  snprintf(cfg.cu_up_addr, sizeof(cfg.cu_up_addr), "10.53.2.11");
+
+  uint32_t mcg_f1c = 0, mcg_f1u = 0, scg_ip = 0;
+  ASSERT_EQ(inet_pton(AF_INET, "10.53.3.10", &mcg_f1c), 1);
+  ASSERT_EQ(inet_pton(AF_INET, "10.53.3.11", &mcg_f1u), 1);
+  ASSERT_EQ(inet_pton(AF_INET, "10.53.4.10", &scg_ip), 1);
+
+  nr_bap_ipsec_state_t st;
+  nr_bap_ipsec_init(&st, &cfg);
+  ASSERT_EQ(nr_bap_ipsec_install(&st, mcg_f1c, mcg_f1u), 0);
+  ASSERT_EQ(st.num_installed, 4u);
+
+  nr_bap_ipsec_installed_entry_t saved_mcg[4] = {};
+  memcpy(saved_mcg, st.entries, sizeof(saved_mcg));
+
+  for (int cycle = 0; cycle < 5; ++cycle) {
+    ASSERT_EQ(nr_bap_ipsec_add_path(&st, scg_ip, scg_ip), 0);
+    EXPECT_EQ(st.num_installed, 8u);
+    EXPECT_TRUE(nr_bap_ipsec_has_path(&st, mcg_f1c, mcg_f1u));
+    EXPECT_TRUE(nr_bap_ipsec_has_path(&st, scg_ip, scg_ip));
+
+    ASSERT_EQ(nr_bap_ipsec_remove_path(&st, scg_ip, scg_ip), 0);
+    EXPECT_EQ(st.num_installed, 4u);
+    EXPECT_TRUE(st.installed);
+    EXPECT_TRUE(nr_bap_ipsec_has_path(&st, mcg_f1c, mcg_f1u));
+    EXPECT_FALSE(nr_bap_ipsec_has_path(&st, scg_ip, scg_ip));
+    EXPECT_EQ(memcmp(st.entries, saved_mcg, sizeof(saved_mcg)), 0);
+  }
+
+  ASSERT_EQ(nr_bap_ipsec_remove_path(&st, mcg_f1c, mcg_f1u), 0);
+  EXPECT_EQ(st.num_installed, 0u);
+  EXPECT_FALSE(st.installed);
+  EXPECT_FALSE(nr_bap_ipsec_has_path(&st, mcg_f1c, mcg_f1u));
+}
+
 } // namespace
 
 int main(int argc, char **argv)

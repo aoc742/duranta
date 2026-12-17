@@ -420,6 +420,32 @@ void nr_bap_ipsec_init(nr_bap_ipsec_state_t *st, const nr_bap_ipsec_config_t *cf
   st->initialized = true;
 }
 
+static bool has_installed_entry(const nr_bap_ipsec_state_t *st,
+                                uint32_t src_be,
+                                uint32_t dst_be,
+                                uint32_t spi,
+                                uint8_t proto,
+                                uint8_t policy_dir,
+                                uint16_t sport_be,
+                                uint16_t sport_mask_be,
+                                uint16_t dport_be,
+                                uint16_t dport_mask_be)
+{
+  if (st == NULL) {
+    return false;
+  }
+  for (size_t i = 0; i < st->num_installed; ++i) {
+    const nr_bap_ipsec_installed_entry_t *e = &st->entries[i];
+    if (e->active && e->src_ipv4_be == src_be && e->dst_ipv4_be == dst_be && e->spi == spi
+        && e->proto == proto && e->policy_dir == policy_dir && e->sport_be == sport_be
+        && e->sport_mask_be == sport_mask_be && e->dport_be == dport_be
+        && e->dport_mask_be == dport_mask_be) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static int install_sa_and_spd(nr_bap_ipsec_state_t *st,
                               const uint8_t psk_raw[32],
                               uint32_t src_be,
@@ -433,6 +459,12 @@ static int install_sa_and_spd(nr_bap_ipsec_state_t *st,
                               uint16_t dport_be,
                               uint16_t dport_mask_be)
 {
+  if (has_installed_entry(st, src_be, dst_be, spi, proto, policy_dir, sport_be, sport_mask_be, dport_be, dport_mask_be)) {
+    return 0;
+  }
+  if (st->num_installed >= NR_BAP_IPSEC_MAX_ENTRIES) {
+    return -ENOSPC;
+  }
   uint8_t key_mat[NR_BAP_IPSEC_AEAD_KEY_BYTES];
   int rc = nr_bap_ipsec_derive_gcm_key(psk_raw, src_be, dst_be, kdf_tag, key_mat);
   if (rc != 0) {
@@ -478,19 +510,17 @@ static int install_sa_and_spd(nr_bap_ipsec_state_t *st,
   }
   memset(key_mat, 0, sizeof(key_mat));
 
-  if (st->num_installed < NR_BAP_IPSEC_MAX_ENTRIES) {
-    nr_bap_ipsec_installed_entry_t *e = &st->entries[st->num_installed++];
-    e->active = true;
-    e->src_ipv4_be = src_be;
-    e->dst_ipv4_be = dst_be;
-    e->spi = spi;
-    e->proto = proto;
-    e->policy_dir = policy_dir;
-    e->sport_be = sport_be;
-    e->sport_mask_be = sport_mask_be;
-    e->dport_be = dport_be;
-    e->dport_mask_be = dport_mask_be;
-  }
+  nr_bap_ipsec_installed_entry_t *e = &st->entries[st->num_installed++];
+  e->active = true;
+  e->src_ipv4_be = src_be;
+  e->dst_ipv4_be = dst_be;
+  e->spi = spi;
+  e->proto = proto;
+  e->policy_dir = policy_dir;
+  e->sport_be = sport_be;
+  e->sport_mask_be = sport_mask_be;
+  e->dport_be = dport_be;
+  e->dport_mask_be = dport_mask_be;
   return 0;
 }
 
@@ -506,7 +536,10 @@ static bool is_valid_tunnel_ipv4_be(uint32_t ipv4_be)
   return true;
 }
 
-int nr_bap_ipsec_install(nr_bap_ipsec_state_t *st, uint32_t iab_du_f1c_ipv4_be, uint32_t iab_du_f1u_ipv4_be)
+static int ipsec_install_common(nr_bap_ipsec_state_t *st,
+                                uint32_t iab_du_f1c_ipv4_be,
+                                uint32_t iab_du_f1u_ipv4_be,
+                                bool flush_existing)
 {
   if (st == NULL || !st->initialized) {
     return -EINVAL;
@@ -552,13 +585,18 @@ int nr_bap_ipsec_install(nr_bap_ipsec_state_t *st, uint32_t iab_du_f1c_ipv4_be, 
     return psk_rc;
   }
 
-  if (st->installed && st->active_f1c_ipv4_be == f1c_ip && st->active_f1u_ipv4_be == f1u_ip
+  if (flush_existing && st->installed && st->active_f1c_ipv4_be == f1c_ip && st->active_f1u_ipv4_be == f1u_ip
       && st->active_cu_cp_ipv4_be == cu_cp_be && st->active_cu_up_ipv4_be == cu_up_be) {
     memset(psk_raw, 0, sizeof(psk_raw));
     return 0;
   }
 
-  if (st->installed) {
+  if (!flush_existing && nr_bap_ipsec_has_path(st, f1c_ip, f1u_ip)) {
+    memset(psk_raw, 0, sizeof(psk_raw));
+    return 0;
+  }
+
+  if (flush_existing && st->installed) {
     (void)nr_bap_ipsec_flush(st);
   }
 
@@ -580,6 +618,7 @@ int nr_bap_ipsec_install(nr_bap_ipsec_state_t *st, uint32_t iab_du_f1c_ipv4_be, 
     return -EINVAL;
   }
 
+  const size_t prev_num_installed = st->num_installed;
   int rc = 0;
   if (has_cu_cp && f1c_ip != 0u) {
     const uint32_t spi_u2d = nr_bap_ipsec_compute_spi(st->cfg.spi_base, f1c_ip, NR_BAP_IPSEC_DIR_F1C_U2D);
@@ -605,13 +644,29 @@ int nr_bap_ipsec_install(nr_bap_ipsec_state_t *st, uint32_t iab_du_f1c_ipv4_be, 
   memset(psk_raw, 0, sizeof(psk_raw));
 
   if (rc != 0) {
-    (void)nr_bap_ipsec_flush(st);
+    if (flush_existing) {
+      (void)nr_bap_ipsec_flush(st);
+    } else {
+      for (size_t i = prev_num_installed; i < st->num_installed; ++i) {
+        if (st->entries[i].active && !st->cfg.dry_run_no_netlink) {
+          (void)xfrm_del_policy(++st->nl_seq, &st->entries[i]);
+          (void)xfrm_del_sa(++st->nl_seq, st->entries[i].dst_ipv4_be, st->entries[i].spi);
+        }
+        memset(&st->entries[i], 0, sizeof(st->entries[i]));
+      }
+      st->num_installed = prev_num_installed;
+    }
     return rc;
   }
 
+  const bool was_installed = st->installed;
   st->installed = true;
-  st->active_f1c_ipv4_be = f1c_ip;
-  st->active_f1u_ipv4_be = f1u_ip;
+  if (flush_existing || !was_installed || st->active_f1c_ipv4_be == 0u) {
+    st->active_f1c_ipv4_be = f1c_ip;
+  }
+  if (flush_existing || !was_installed || st->active_f1u_ipv4_be == 0u) {
+    st->active_f1u_ipv4_be = f1u_ip;
+  }
   st->active_cu_cp_ipv4_be = cu_cp_be;
   st->active_cu_up_ipv4_be = cu_up_be;
 
@@ -621,16 +676,148 @@ int nr_bap_ipsec_install(nr_bap_ipsec_state_t *st, uint32_t iab_du_f1c_ipv4_be, 
     (void)inet_ntop(AF_INET, &f1c_ip, f1c_s, sizeof(f1c_s));
     (void)inet_ntop(AF_INET, &f1u_ip, f1u_s, sizeof(f1u_s));
     LOG_I(BAP,
-          "IAB IPsec: Installed %zu ESP rfc4106(gcm(aes)) tunnels (f1c=%s->%s f1u=%s->%s spi_base=0x%x dry_run=%d)\n",
+          "IAB IPsec: Installed %zu ESP rfc4106(gcm(aes)) tunnels (f1c=%s->%s f1u=%s->%s spi_base=0x%x dry_run=%d flush=%d)\n",
           st->num_installed,
           f1c_s,
           st->cfg.cu_cp_addr,
           f1u_s,
           st->cfg.cu_up_addr,
           st->cfg.spi_base,
-          st->cfg.dry_run_no_netlink ? 1 : 0);
+          st->cfg.dry_run_no_netlink ? 1 : 0,
+          flush_existing ? 1 : 0);
   }
   return 0;
+}
+
+int nr_bap_ipsec_install(nr_bap_ipsec_state_t *st, uint32_t iab_du_f1c_ipv4_be, uint32_t iab_du_f1u_ipv4_be)
+{
+  return ipsec_install_common(st, iab_du_f1c_ipv4_be, iab_du_f1u_ipv4_be, true);
+}
+
+int nr_bap_ipsec_add_path(nr_bap_ipsec_state_t *st, uint32_t iab_du_f1c_ipv4_be, uint32_t iab_du_f1u_ipv4_be)
+{
+  return ipsec_install_common(st, iab_du_f1c_ipv4_be, iab_du_f1u_ipv4_be, false);
+}
+
+bool nr_bap_ipsec_has_path(const nr_bap_ipsec_state_t *st, uint32_t iab_du_f1c_ipv4_be, uint32_t iab_du_f1u_ipv4_be)
+{
+  if (st == NULL || !st->initialized || !st->cfg.enabled || !st->installed) {
+    return false;
+  }
+  const uint32_t f1c_ip = (iab_du_f1c_ipv4_be != 0u) ? iab_du_f1c_ipv4_be : iab_du_f1u_ipv4_be;
+  const uint32_t f1u_ip = (iab_du_f1u_ipv4_be != 0u) ? iab_du_f1u_ipv4_be : f1c_ip;
+  if (!is_valid_tunnel_ipv4_be(f1c_ip) || !is_valid_tunnel_ipv4_be(f1u_ip)) {
+    return false;
+  }
+  if (strcmp(st->cfg.backend, "strongswan") == 0) {
+    return st->active_f1c_ipv4_be == f1c_ip && st->active_f1u_ipv4_be == f1u_ip;
+  }
+  if (strcmp(st->cfg.backend, "xfrm") != 0) {
+    return false;
+  }
+
+  uint32_t cu_cp_be = 0u;
+  uint32_t cu_up_be = 0u;
+  bool checked_any = false;
+  if (st->cfg.cu_cp_addr[0] != '\0') {
+    if (inet_pton(AF_INET, st->cfg.cu_cp_addr, &cu_cp_be) != 1 || !is_valid_tunnel_ipv4_be(cu_cp_be)) {
+      return false;
+    }
+    const uint32_t spi_u2d = nr_bap_ipsec_compute_spi(st->cfg.spi_base, f1c_ip, NR_BAP_IPSEC_DIR_F1C_U2D);
+    const uint32_t spi_d2u = nr_bap_ipsec_compute_spi(st->cfg.spi_base, f1c_ip, NR_BAP_IPSEC_DIR_F1C_D2U);
+    if (!has_installed_entry(st, f1c_ip, cu_cp_be, spi_u2d, IPPROTO_SCTP, XFRM_POLICY_OUT, 0, 0, 0, 0)
+        || !has_installed_entry(st, cu_cp_be, f1c_ip, spi_d2u, IPPROTO_SCTP, XFRM_POLICY_IN, 0, 0, 0, 0)) {
+      return false;
+    }
+    checked_any = true;
+  }
+  if (st->cfg.cu_up_addr[0] != '\0') {
+    if (inet_pton(AF_INET, st->cfg.cu_up_addr, &cu_up_be) != 1 || !is_valid_tunnel_ipv4_be(cu_up_be)) {
+      return false;
+    }
+    const uint32_t spi_u2d = nr_bap_ipsec_compute_spi(st->cfg.spi_base, f1u_ip, NR_BAP_IPSEC_DIR_F1U_U2D);
+    const uint32_t spi_d2u = nr_bap_ipsec_compute_spi(st->cfg.spi_base, f1u_ip, NR_BAP_IPSEC_DIR_F1U_D2U);
+    const uint16_t port_be = htons(NR_BAP_IPSEC_GTPU_PORT);
+    if (!has_installed_entry(st, f1u_ip, cu_up_be, spi_u2d, IPPROTO_UDP, XFRM_POLICY_OUT, 0, 0, port_be, 0xFFFFu)
+        || !has_installed_entry(st, cu_up_be, f1u_ip, spi_d2u, IPPROTO_UDP, XFRM_POLICY_IN, port_be, 0xFFFFu, 0, 0)) {
+      return false;
+    }
+    checked_any = true;
+  }
+  return checked_any;
+}
+
+int nr_bap_ipsec_remove_path(nr_bap_ipsec_state_t *st, uint32_t iab_du_f1c_ipv4_be, uint32_t iab_du_f1u_ipv4_be)
+{
+  if (st == NULL || !st->initialized) {
+    return -EINVAL;
+  }
+  if (!st->cfg.enabled || !st->installed || (iab_du_f1c_ipv4_be == 0u && iab_du_f1u_ipv4_be == 0u)) {
+    return 0;
+  }
+
+  int first_err = 0;
+  size_t write_idx = 0u;
+  const size_t prev_count = st->num_installed;
+  for (size_t i = 0; i < prev_count; ++i) {
+    nr_bap_ipsec_installed_entry_t *e = &st->entries[i];
+    const bool match_f1c = (iab_du_f1c_ipv4_be != 0u && e->proto == IPPROTO_SCTP
+                            && (e->src_ipv4_be == iab_du_f1c_ipv4_be || e->dst_ipv4_be == iab_du_f1c_ipv4_be));
+    const bool match_f1u = (iab_du_f1u_ipv4_be != 0u && e->proto == IPPROTO_UDP
+                            && (e->src_ipv4_be == iab_du_f1u_ipv4_be || e->dst_ipv4_be == iab_du_f1u_ipv4_be));
+    if (e->active && (match_f1c || match_f1u)) {
+      if (!st->cfg.dry_run_no_netlink) {
+        const int rc_pol = xfrm_del_policy(++st->nl_seq, e);
+        if (rc_pol != 0 && first_err == 0) {
+          first_err = rc_pol;
+        }
+        const int rc_sa = xfrm_del_sa(++st->nl_seq, e->dst_ipv4_be, e->spi);
+        if (rc_sa != 0 && first_err == 0) {
+          first_err = rc_sa;
+        }
+      }
+      continue;
+    }
+    if (e->active) {
+      if (write_idx != i) {
+        st->entries[write_idx] = *e;
+      }
+      ++write_idx;
+    }
+  }
+  for (size_t i = write_idx; i < prev_count; ++i) {
+    memset(&st->entries[i], 0, sizeof(st->entries[i]));
+  }
+  st->num_installed = write_idx;
+  if (st->num_installed == 0u) {
+    st->installed = false;
+    st->active_f1c_ipv4_be = 0u;
+    st->active_f1u_ipv4_be = 0u;
+    st->active_cu_cp_ipv4_be = 0u;
+    st->active_cu_up_ipv4_be = 0u;
+  } else {
+    if (iab_du_f1c_ipv4_be != 0u && st->active_f1c_ipv4_be == iab_du_f1c_ipv4_be) {
+      st->active_f1c_ipv4_be = 0u;
+      for (size_t i = 0; i < st->num_installed; ++i) {
+        if (st->entries[i].active && st->entries[i].proto == IPPROTO_SCTP
+            && st->entries[i].policy_dir == XFRM_POLICY_OUT) {
+          st->active_f1c_ipv4_be = st->entries[i].src_ipv4_be;
+          break;
+        }
+      }
+    }
+    if (iab_du_f1u_ipv4_be != 0u && st->active_f1u_ipv4_be == iab_du_f1u_ipv4_be) {
+      st->active_f1u_ipv4_be = 0u;
+      for (size_t i = 0; i < st->num_installed; ++i) {
+        if (st->entries[i].active && st->entries[i].proto == IPPROTO_UDP
+            && st->entries[i].policy_dir == XFRM_POLICY_OUT) {
+          st->active_f1u_ipv4_be = st->entries[i].src_ipv4_be;
+          break;
+        }
+      }
+    }
+  }
+  return first_err;
 }
 
 int nr_bap_ipsec_flush(nr_bap_ipsec_state_t *st)

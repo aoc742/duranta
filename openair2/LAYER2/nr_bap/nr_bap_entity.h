@@ -99,6 +99,10 @@ typedef struct {
   size_t num_child_peers;
   uint16_t downstream_peers[NR_BAP_MAX_CHILD_PEERS];
   size_t num_downstream_peers;
+  bool has_secondary_ul;
+  nr_bap_routing_id_t secondary_ul_routing_id;
+  uint16_t secondary_ul_next_hop;
+  uint16_t secondary_ul_bh_rlc_ch;
 } nr_bap_tables_snapshot_t;
 
 typedef struct {
@@ -162,6 +166,11 @@ int nr_bap_entity_configure_default_ul(nr_bap_entity_t *ent,
                                        const nr_bap_entity_callbacks_t *opt_cbs,
                                        bool replace_old_ul_route,
                                        bool update_transit_default_ch);
+int nr_bap_entity_configure_secondary_ul(nr_bap_entity_t *ent,
+                                         const nr_bap_routing_id_t *routing_id,
+                                         uint16_t next_hop,
+                                         uint16_t bh_rlc_ch);
+void nr_bap_entity_clear_secondary_ul(nr_bap_entity_t *ent);
 
 int nr_bap_entity_add_route(nr_bap_entity_t *ent, const nr_bap_routing_id_t *id, uint16_t next_hop);
 int nr_bap_entity_add_downstream_route(nr_bap_entity_t *ent, const nr_bap_routing_id_t *id, uint16_t next_hop);
@@ -174,6 +183,7 @@ int nr_bap_entity_get_peer_counts(nr_bap_entity_t *ent, size_t *out_child_peers,
 int nr_bap_entity_add_rewrite(nr_bap_entity_t *ent, const nr_bap_rewrite_entry_t *entry);
 int nr_bap_entity_remove_rewrite(nr_bap_entity_t *ent, const nr_bap_routing_id_t *ingress_id);
 int nr_bap_entity_add_traffic_map_ip(nr_bap_entity_t *ent, const nr_bap_traffic_map_entry_t *entry);
+int nr_bap_entity_remove_traffic_map_by_next_hop(nr_bap_entity_t *ent, uint16_t next_hop);
 int nr_bap_entity_set_non_up_map(nr_bap_entity_t *ent,
                                  nr_bap_non_up_traffic_type_t type,
                                  const nr_bap_map_target_t *target);

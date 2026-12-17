@@ -59,6 +59,7 @@ void nr_bap_traffic_map_set_default_ul(nr_bap_traffic_map_table_t *tbl,
                                        uint16_t egress_ch);
 void nr_bap_traffic_map_clear_default_ul(nr_bap_traffic_map_table_t *tbl);
 int nr_bap_traffic_map_add_ip(nr_bap_traffic_map_table_t *tbl, const nr_bap_traffic_map_entry_t *entry);
+size_t nr_bap_traffic_map_remove_by_next_hop(nr_bap_traffic_map_table_t *tbl, uint16_t next_hop);
 void nr_bap_traffic_map_clear_ip(nr_bap_traffic_map_table_t *tbl);
 int nr_bap_traffic_map_set_non_up(nr_bap_traffic_map_table_t *tbl,
                                   nr_bap_non_up_traffic_type_t type,

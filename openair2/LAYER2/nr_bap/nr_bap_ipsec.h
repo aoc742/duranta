@@ -23,7 +23,7 @@ extern "C" {
 #define NR_BAP_IPSEC_AEAD_ICV_BITS 128u
 #define NR_BAP_IPSEC_GTPU_PORT 2152u
 #define NR_BAP_IPSEC_DEFAULT_STRONGSWAN_CONF "/run/iab-ipsec/swanctl_iab.conf"
-#define NR_BAP_IPSEC_MAX_ENTRIES 4u
+#define NR_BAP_IPSEC_MAX_ENTRIES 16u
 
 typedef enum {
   NR_BAP_IPSEC_DIR_F1C_U2D = 0,
@@ -106,6 +106,9 @@ size_t nr_bap_ipsec_build_newpolicy_msg(uint8_t *buf,
 
 void nr_bap_ipsec_init(nr_bap_ipsec_state_t *st, const nr_bap_ipsec_config_t *cfg);
 int nr_bap_ipsec_install(nr_bap_ipsec_state_t *st, uint32_t iab_du_f1c_ipv4_be, uint32_t iab_du_f1u_ipv4_be);
+int nr_bap_ipsec_add_path(nr_bap_ipsec_state_t *st, uint32_t iab_du_f1c_ipv4_be, uint32_t iab_du_f1u_ipv4_be);
+bool nr_bap_ipsec_has_path(const nr_bap_ipsec_state_t *st, uint32_t iab_du_f1c_ipv4_be, uint32_t iab_du_f1u_ipv4_be);
+int nr_bap_ipsec_remove_path(nr_bap_ipsec_state_t *st, uint32_t iab_du_f1c_ipv4_be, uint32_t iab_du_f1u_ipv4_be);
 int nr_bap_ipsec_flush(nr_bap_ipsec_state_t *st);
 
 #ifdef __cplusplus

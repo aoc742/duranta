@@ -111,11 +111,29 @@ static void add_downstream_peer_snap(nr_bap_tables_snapshot_t *snap, uint16_t ad
   }
 }
 
+static void remove_downstream_peer_snap(nr_bap_tables_snapshot_t *snap, uint16_t addr)
+{
+  if (!nr_bap_is_valid_address(addr)) {
+    return;
+  }
+  size_t write_idx = 0;
+  for (size_t i = 0; i < snap->num_downstream_peers; ++i) {
+    if (snap->downstream_peers[i] != addr) {
+      snap->downstream_peers[write_idx++] = snap->downstream_peers[i];
+    }
+  }
+  snap->num_downstream_peers = write_idx;
+}
+
 static void prune_downstream_peers_snap(nr_bap_tables_snapshot_t *snap)
 {
   size_t write_idx = 0;
   for (size_t i = 0; i < snap->num_downstream_peers; ++i) {
     const uint16_t nh = snap->downstream_peers[i];
+    if ((snap->cfg.has_default_ul && nh == snap->cfg.default_ul_next_hop)
+        || (snap->has_secondary_ul && nh == snap->secondary_ul_next_hop)) {
+      continue;
+    }
     bool still_present = false;
     for (size_t r = 0; r < snap->routing.num_routes; ++r) {
       const nr_bap_routing_entry_t *entry = &snap->routing.routes[r];
@@ -124,6 +142,10 @@ static void prune_downstream_peers_snap(nr_bap_tables_snapshot_t *snap)
       }
       if (snap->cfg.has_default_ul && nr_bap_is_valid_address(snap->cfg.default_ul_routing_id.bap_address)
           && entry->routing_id.bap_address == snap->cfg.default_ul_routing_id.bap_address) {
+        continue;
+      }
+      if (snap->has_secondary_ul && nr_bap_is_valid_address(snap->secondary_ul_routing_id.bap_address)
+          && entry->routing_id.bap_address == snap->secondary_ul_routing_id.bap_address) {
         continue;
       }
       still_present = true;
@@ -158,6 +180,16 @@ static bool has_explicit_transit_mapping_snap(const nr_bap_transit_map_table_t *
   return false;
 }
 
+static bool is_excluded_peer(uint16_t peer, const uint16_t *excluded, size_t num_excluded)
+{
+  for (size_t i = 0; i < num_excluded; ++i) {
+    if (excluded[i] == peer) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool has_alternate_up_parent_path_snap(const nr_bap_entity_t *ent,
                                               const nr_bap_tables_snapshot_t *snap,
                                               uint16_t failed_peer)
@@ -171,22 +203,65 @@ static bool has_alternate_up_parent_path_snap(const nr_bap_entity_t *ent,
     excluded[num_excluded++] = snap->child_peers[i];
   }
   for (size_t i = 0; i < snap->num_downstream_peers; ++i) {
-    excluded[num_excluded++] = snap->downstream_peers[i];
+    const uint16_t dp = snap->downstream_peers[i];
+    if ((snap->cfg.has_default_ul && dp == snap->cfg.default_ul_next_hop)
+        || (snap->has_secondary_ul && dp == snap->secondary_ul_next_hop)) {
+      continue;
+    }
+    excluded[num_excluded++] = dp;
   }
   uint16_t required_dst = NR_BAP_INVALID_ADDRESS;
   if (snap->cfg.role == NR_BAP_ROLE_IAB_MT && snap->cfg.has_default_ul
       && nr_bap_is_valid_address(snap->cfg.default_ul_routing_id.bap_address)) {
     required_dst = snap->cfg.default_ul_routing_id.bap_address;
   }
-  if (nr_bap_routing_has_any_up_route_for_dst_excluding(&snap->routing, required_dst, excluded, num_excluded)) {
-    return true;
+  /* 1) Check routing table for required_dst verifying both atomic link_up and routing link state */
+  for (size_t i = 0; i < snap->routing.num_routes; ++i) {
+    const nr_bap_routing_entry_t *r = &snap->routing.routes[i];
+    if (!r->valid || !nr_bap_is_valid_address(r->next_hop)) {
+      continue;
+    }
+    if (nr_bap_is_valid_address(required_dst) && r->routing_id.bap_address != required_dst) {
+      continue;
+    }
+    if (!is_excluded_peer(r->next_hop, excluded, num_excluded)
+        && bap_is_link_up_atomic(ent, r->next_hop)
+        && nr_bap_routing_is_link_up(&snap->routing, r->next_hop)) {
+      return true;
+    }
   }
+  /* 2) Check explicit default UL parent */
   if (snap->cfg.has_default_ul && nr_bap_is_valid_address(snap->cfg.default_ul_next_hop)
-      && snap->cfg.default_ul_next_hop != failed_peer && !is_child_peer_snap(snap, snap->cfg.default_ul_next_hop)
-      && !is_downstream_peer_snap(snap, snap->cfg.default_ul_next_hop)
+      && !is_excluded_peer(snap->cfg.default_ul_next_hop, excluded, num_excluded)
       && bap_is_link_up_atomic(ent, snap->cfg.default_ul_next_hop)
       && nr_bap_routing_is_link_up(&snap->routing, snap->cfg.default_ul_next_hop)) {
     return true;
+  }
+  /* 3) Check explicit NR-DC secondary (SCG) UL parent (may target a distinct donor BAP address e.g. 0x00a) */
+  if (snap->has_secondary_ul && nr_bap_is_valid_address(snap->secondary_ul_next_hop)
+      && !is_excluded_peer(snap->secondary_ul_next_hop, excluded, num_excluded)
+      && bap_is_link_up_atomic(ent, snap->secondary_ul_next_hop)
+      && nr_bap_routing_is_link_up(&snap->routing, snap->secondary_ul_next_hop)) {
+    return true;
+  }
+  /* 4) Check UL traffic-map entries resolving through an ACTIVE route to an UP alternate parent */
+  if (snap->cfg.role == NR_BAP_ROLE_IAB_MT) {
+    for (size_t i = 0; i < snap->traffic_map.num_ip_entries; ++i) {
+      const nr_bap_traffic_map_entry_t *e = &snap->traffic_map.ip_entries[i];
+      if (!e->valid) {
+        continue;
+      }
+      nr_bap_route_action_t act;
+      nr_bap_routing_resolve_tx(&snap->routing, &e->routing_id, &act);
+      if (act.kind != NR_BAP_ROUTE_FORWARD || !nr_bap_is_valid_address(act.next_hop)) {
+        continue;
+      }
+      const uint16_t nh = act.next_hop;
+      if (!is_excluded_peer(nh, excluded, num_excluded) && bap_is_link_up_atomic(ent, nh)
+          && nr_bap_routing_is_link_up(&snap->routing, nh)) {
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -570,6 +645,7 @@ int nr_bap_entity_configure_default_ul(nr_bap_entity_t *ent,
   }
   nr_bap_routing_set_local_addr(&next->routing, cfg->local_bap_address);
   if (cfg->has_default_ul) {
+    remove_downstream_peer_snap(next, cfg->default_ul_next_hop);
     (void)nr_bap_routing_add_or_update(&next->routing, &cfg->default_ul_routing_id, cfg->default_ul_next_hop);
     (void)nr_bap_routing_set_link_state(&next->routing, cfg->default_ul_next_hop, true);
     if (nr_bap_is_valid_address(cfg->default_ul_next_hop)) {
@@ -586,6 +662,53 @@ int nr_bap_entity_configure_default_ul(nr_bap_entity_t *ent,
   return 0;
 }
 
+int nr_bap_entity_configure_secondary_ul(nr_bap_entity_t *ent,
+                                         const nr_bap_routing_id_t *routing_id,
+                                         uint16_t next_hop,
+                                         uint16_t bh_rlc_ch)
+{
+  if (ent == NULL || !ent->lock_initialized || !nr_bap_is_valid_address(next_hop)) {
+    return -EINVAL;
+  }
+  pthread_mutex_lock(&ent->ctrl_lock);
+  uint32_t next_idx = 0;
+  nr_bap_tables_snapshot_t *next = bap_snap_prepare_next_locked(ent, &next_idx);
+  next->has_secondary_ul = true;
+  if (routing_id && nr_bap_is_valid_routing_id(routing_id)) {
+    next->secondary_ul_routing_id = *routing_id;
+  } else {
+    next->secondary_ul_routing_id.bap_address = next_hop;
+    next->secondary_ul_routing_id.path_id = 1u;
+  }
+  next->secondary_ul_next_hop = next_hop;
+  next->secondary_ul_bh_rlc_ch = bh_rlc_ch;
+  remove_downstream_peer_snap(next, next_hop);
+  if (nr_bap_is_valid_routing_id(&next->secondary_ul_routing_id)) {
+    (void)nr_bap_routing_add_or_update(&next->routing, &next->secondary_ul_routing_id, next_hop);
+  }
+  atomic_store_explicit(&ent->link_up[next_hop], true, memory_order_release);
+  (void)nr_bap_routing_set_link_state(&next->routing, next_hop, true);
+  bap_snap_commit_locked(ent, next_idx);
+  pthread_mutex_unlock(&ent->ctrl_lock);
+  return 0;
+}
+
+void nr_bap_entity_clear_secondary_ul(nr_bap_entity_t *ent)
+{
+  if (ent == NULL || !ent->lock_initialized) {
+    return;
+  }
+  pthread_mutex_lock(&ent->ctrl_lock);
+  uint32_t next_idx = 0;
+  nr_bap_tables_snapshot_t *next = bap_snap_prepare_next_locked(ent, &next_idx);
+  next->has_secondary_ul = false;
+  memset(&next->secondary_ul_routing_id, 0, sizeof(next->secondary_ul_routing_id));
+  next->secondary_ul_next_hop = 0;
+  next->secondary_ul_bh_rlc_ch = 0;
+  bap_snap_commit_locked(ent, next_idx);
+  pthread_mutex_unlock(&ent->ctrl_lock);
+}
+
 int nr_bap_entity_add_route(nr_bap_entity_t *ent, const nr_bap_routing_id_t *id, uint16_t next_hop)
 {
   if (ent == NULL) {
@@ -596,6 +719,7 @@ int nr_bap_entity_add_route(nr_bap_entity_t *ent, const nr_bap_routing_id_t *id,
   nr_bap_tables_snapshot_t *next = bap_snap_prepare_next_locked(ent, &next_idx);
   const int rc = nr_bap_routing_add_or_update(&next->routing, id, next_hop);
   if (rc == 0) {
+    remove_downstream_peer_snap(next, next_hop);
     bap_snap_commit_locked(ent, next_idx);
   }
   pthread_mutex_unlock(&ent->ctrl_lock);
@@ -612,7 +736,11 @@ int nr_bap_entity_add_downstream_route(nr_bap_entity_t *ent, const nr_bap_routin
   nr_bap_tables_snapshot_t *next = bap_snap_prepare_next_locked(ent, &next_idx);
   const int rc = nr_bap_routing_add_or_update(&next->routing, id, next_hop);
   if (rc == 0) {
-    add_downstream_peer_snap(next, next_hop);
+    const bool is_parent_ul = (next->cfg.has_default_ul && next_hop == next->cfg.default_ul_next_hop)
+                              || (next->has_secondary_ul && next_hop == next->secondary_ul_next_hop);
+    if (!is_parent_ul) {
+      add_downstream_peer_snap(next, next_hop);
+    }
     bap_snap_commit_locked(ent, next_idx);
   }
   pthread_mutex_unlock(&ent->ctrl_lock);
@@ -719,6 +847,22 @@ int nr_bap_entity_add_traffic_map_ip(nr_bap_entity_t *ent, const nr_bap_traffic_
   }
   pthread_mutex_unlock(&ent->ctrl_lock);
   return rc;
+}
+
+int nr_bap_entity_remove_traffic_map_by_next_hop(nr_bap_entity_t *ent, uint16_t next_hop)
+{
+  if (ent == NULL || !ent->lock_initialized) {
+    return -EINVAL;
+  }
+  pthread_mutex_lock(&ent->ctrl_lock);
+  uint32_t next_idx = 0;
+  nr_bap_tables_snapshot_t *next = bap_snap_prepare_next_locked(ent, &next_idx);
+  const size_t removed = nr_bap_traffic_map_remove_by_next_hop(&next->traffic_map, next_hop);
+  if (removed > 0u) {
+    bap_snap_commit_locked(ent, next_idx);
+  }
+  pthread_mutex_unlock(&ent->ctrl_lock);
+  return 0;
 }
 
 int nr_bap_entity_set_non_up_map(nr_bap_entity_t *ent,
@@ -908,14 +1052,74 @@ static int dispatch_tx_target_lockfree(nr_bap_entity_t *ent,
       }
       atomic_fetch_add_explicit(&ent->stats.rerouted_pdus, 1ULL, memory_order_relaxed);
     }
-  } else {
-    /* Direct traffic-map fallback only if routing table had no explicit entry and link is UP. */
-    if (nr_bap_routing_has_route_for_id(&snap->routing, &target->routing_id)
-        || !bap_is_link_up_atomic(ent, target->next_hop)
-        || !nr_bap_routing_is_link_up(&snap->routing, target->next_hop)) {
+  } else if (!nr_bap_routing_has_route_for_id(&snap->routing, &target->routing_id)
+             && nr_bap_is_valid_address(target->next_hop)
+             && bap_is_link_up_atomic(ent, target->next_hop)
+             && nr_bap_routing_is_link_up(&snap->routing, target->next_hop)) {
+    /* Direct traffic-map send when routing table had no explicit entry and link is UP. */
+  } else if (snap->cfg.role == NR_BAP_ROLE_IAB_MT) {
+    /* Cross-CG / cross-donor NR-DC fast failover: primary route & same-dst paths are DOWN,
+     * fail over atomically to the surviving UP parent path (SCG <-> MCG) and rewrite BAP header. */
+    bool found_alt_parent = false;
+    if (snap->has_secondary_ul && nr_bap_is_valid_address(snap->secondary_ul_next_hop)
+        && snap->secondary_ul_next_hop != target->next_hop
+        && !is_child_peer_snap(snap, snap->secondary_ul_next_hop)
+        && !is_downstream_peer_snap(snap, snap->secondary_ul_next_hop)
+        && bap_is_link_up_atomic(ent, snap->secondary_ul_next_hop)
+        && nr_bap_routing_is_link_up(&snap->routing, snap->secondary_ul_next_hop)) {
+      eff_id = snap->secondary_ul_routing_id;
+      eff_next_hop = snap->secondary_ul_next_hop;
+      if (snap->secondary_ul_bh_rlc_ch != 0u) {
+        eff_egress_ch = snap->secondary_ul_bh_rlc_ch;
+      }
+      found_alt_parent = true;
+    } else if (snap->cfg.has_default_ul && nr_bap_is_valid_address(snap->cfg.default_ul_next_hop)
+               && snap->cfg.default_ul_next_hop != target->next_hop
+               && !is_child_peer_snap(snap, snap->cfg.default_ul_next_hop)
+               && !is_downstream_peer_snap(snap, snap->cfg.default_ul_next_hop)
+               && bap_is_link_up_atomic(ent, snap->cfg.default_ul_next_hop)
+               && nr_bap_routing_is_link_up(&snap->routing, snap->cfg.default_ul_next_hop)) {
+      eff_id = snap->cfg.default_ul_routing_id;
+      eff_next_hop = snap->cfg.default_ul_next_hop;
+      if (snap->cfg.default_ul_bh_rlc_ch != 0u) {
+        eff_egress_ch = snap->cfg.default_ul_bh_rlc_ch;
+      }
+      found_alt_parent = true;
+    } else {
+      for (size_t i = 0; i < snap->traffic_map.num_ip_entries; ++i) {
+        const nr_bap_traffic_map_entry_t *e = &snap->traffic_map.ip_entries[i];
+        if (!e->valid) {
+          continue;
+        }
+        uint16_t nh = e->next_hop;
+        nr_bap_routing_id_t cand_id = e->routing_id;
+        nr_bap_route_action_t cand_act;
+        nr_bap_routing_resolve_tx(&snap->routing, &e->routing_id, &cand_act);
+        if (cand_act.kind == NR_BAP_ROUTE_FORWARD && nr_bap_is_valid_address(cand_act.next_hop)) {
+          nh = cand_act.next_hop;
+          cand_id = cand_act.effective_routing_id;
+        }
+        if (nr_bap_is_valid_address(nh) && nh != target->next_hop
+            && !is_child_peer_snap(snap, nh) && !is_downstream_peer_snap(snap, nh)
+            && bap_is_link_up_atomic(ent, nh) && nr_bap_routing_is_link_up(&snap->routing, nh)) {
+          eff_id = cand_id;
+          eff_next_hop = nh;
+          if (e->egress_ch != 0u) {
+            eff_egress_ch = e->egress_ch;
+          }
+          found_alt_parent = true;
+          break;
+        }
+      }
+    }
+    if (!found_alt_parent) {
       atomic_fetch_add_explicit(&ent->stats.dropped_no_route, 1ULL, memory_order_relaxed);
       return -EHOSTUNREACH;
     }
+    atomic_fetch_add_explicit(&ent->stats.rerouted_pdus, 1ULL, memory_order_relaxed);
+  } else {
+    atomic_fetch_add_explicit(&ent->stats.dropped_no_route, 1ULL, memory_order_relaxed);
+    return -EHOSTUNREACH;
   }
 
   if (is_tx_throttled_atomic(ent, eff_next_hop, eff_egress_ch, &eff_id)) {
@@ -1457,8 +1661,11 @@ int nr_bap_entity_trigger_bh_rlf(nr_bap_entity_t *ent, uint16_t peer)
   uint16_t ctrl_ch = 0;
   bool has_alt_parent = false;
 
-  pthread_mutex_lock(&ent->ctrl_lock);
+  /* Mark link DOWN atomically before taking ctrl_lock so lock-free hot paths
+   * reroute to an alternate parent in <1 us without waiting for control-plane lock. */
   atomic_store_explicit(&ent->link_up[peer], false, memory_order_release);
+
+  pthread_mutex_lock(&ent->ctrl_lock);
   uint32_t next_idx = 0;
   nr_bap_tables_snapshot_t *next = bap_snap_prepare_next_locked(ent, &next_idx);
   nr_bap_routing_set_link_state(&next->routing, peer, false);

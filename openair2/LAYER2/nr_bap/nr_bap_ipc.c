@@ -247,6 +247,13 @@ static void dispatch_ctrl_msg(nr_bap_ipc_server_t *srv, const uint8_t *buf, size
         srv->cbs.on_bap_route_cfg(srv->cbs.ctx, &cfg);
       }
       break;
+    case IAB_IPC_MSG_SCG_STATUS:
+      if (hdr.payload_len == sizeof(iab_ipc_scg_status_t) && srv->cbs.on_scg_status != NULL) {
+        iab_ipc_scg_status_t status;
+        memcpy(&status, payload, sizeof(status));
+        srv->cbs.on_scg_status(srv->cbs.ctx, &status);
+      }
+      break;
     default:
       break;
   }
@@ -816,6 +823,17 @@ int nr_bap_ipc_send_hsna_cfg(nr_bap_ipc_server_t *srv, const iab_ipc_tdd_hsna_cf
   }
   pthread_mutex_lock(&srv->ctrl_mtx);
   const int rc = send_seqpacket_locked(srv, IAB_IPC_MSG_TDD_HSNA_CFG, cfg, sizeof(*cfg), NULL, 0u);
+  pthread_mutex_unlock(&srv->ctrl_mtx);
+  return rc;
+}
+
+int nr_bap_ipc_send_scg_status(nr_bap_ipc_server_t *srv, const iab_ipc_scg_status_t *status)
+{
+  if (srv == NULL || !srv->initialized || status == NULL) {
+    return -EINVAL;
+  }
+  pthread_mutex_lock(&srv->ctrl_mtx);
+  const int rc = send_seqpacket_locked(srv, IAB_IPC_MSG_SCG_STATUS, status, sizeof(*status), NULL, 0u);
   pthread_mutex_unlock(&srv->ctrl_mtx);
   return rc;
 }

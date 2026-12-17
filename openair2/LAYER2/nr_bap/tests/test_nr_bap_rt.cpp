@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -345,6 +346,92 @@ TEST(NrBapRtTest, HalfDuplexRfBlankingZeroAlloc)
     EXPECT_EQ(rx_buf[i], 0x12345678u);
   EXPECT_EQ(nr_rf_atomic_load(&st.rx_blanked_calls), 1ULL);
   EXPECT_EQ(nr_rf_atomic_load(&st.rx_blanked_samples), 16ULL);
+}
+
+TEST(NrBapRtTest, DualCgZeroAllocAndSub200UsP99)
+{
+  RtMockCtx ctx;
+  nr_bap_entity_t ent;
+  nr_bap_entity_config_t cfg = {};
+  cfg.local_bap_address = 0x002u;
+  cfg.role = NR_BAP_ROLE_IAB_MT;
+  cfg.has_default_ul = true;
+  cfg.default_ul_routing_id = {0x001u, 0u};
+  cfg.default_ul_next_hop = 0x001u;
+  cfg.default_ul_bh_rlc_ch = 1u;
+  cfg.bap_ctrl_pdu_ch = 1u;
+
+  const nr_bap_entity_callbacks_t cbs = {
+      rt_tx_rlc_cb,
+      rt_rx_tun_cb,
+      nullptr,
+      &ctx,
+      nullptr,
+      nullptr,
+  };
+  ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+
+  const nr_bap_routing_id_t rid_mcg = {0x001u, 0u};
+  const nr_bap_routing_id_t rid_scg = {0x001u, 1u};
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &rid_mcg, 0x001u), 0);
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &rid_scg, 0x004u), 0);
+
+  nr_bap_traffic_map_entry_t tmap_mcg = {};
+  tmap_mcg.dst_ip.prefix_len = 0u;
+  tmap_mcg.num_dscp = 1u;
+  tmap_mcg.dscp_list[0] = 46u;
+  tmap_mcg.routing_id = rid_mcg;
+  tmap_mcg.next_hop = 0x001u;
+  tmap_mcg.egress_ch = 1u;
+  tmap_mcg.valid = true;
+  ASSERT_EQ(nr_bap_entity_add_traffic_map_ip(&ent, &tmap_mcg), 0);
+
+  nr_bap_traffic_map_entry_t tmap_scg = {};
+  tmap_scg.dst_ip.prefix_len = 0u;
+  tmap_scg.num_dscp = 1u;
+  tmap_scg.dscp_list[0] = 0u;
+  tmap_scg.routing_id = rid_scg;
+  tmap_scg.next_hop = 0x004u;
+  tmap_scg.egress_ch = 2u;
+  tmap_scg.valid = true;
+  ASSERT_EQ(nr_bap_entity_add_traffic_map_ip(&ent, &tmap_scg), 0);
+
+  uint8_t ul_ef[128] = {0x45, static_cast<uint8_t>(46u << 2), 0x00, 128, 0, 1, 0, 0, 64, 17, 0, 0,
+                        10,   53,                              3,    10, 10, 53, 1, 10};
+  uint8_t ul_be[128] = {0x45, 0x00, 0x00, 128, 0, 2, 0, 0, 64, 17, 0, 0, 10, 53, 4, 10, 10, 53, 2, 11};
+  uint8_t dl_pdu[131] = {};
+  const nr_bap_data_hdr_t dl_hdr = {{0x002u, 0u}};
+  ASSERT_EQ(nr_bap_encode_data_hdr(dl_pdu, &dl_hdr), 0);
+
+  constexpr int kIters = 1000;
+  std::vector<double> lat_us;
+  lat_us.reserve(kIters);
+
+  {
+    ScopedNoHeapAlloc guard;
+    for (int i = 0; i < kIters; ++i) {
+      const auto t0 = std::chrono::steady_clock::now();
+      ASSERT_EQ(nr_bap_entity_handle_tx_sdu(&ent, ul_ef, sizeof(ul_ef)), 0);
+      ASSERT_EQ(nr_bap_entity_handle_tx_sdu(&ent, ul_be, sizeof(ul_be)), 0);
+      ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 0x001u, 1u, dl_pdu, sizeof(dl_pdu)), 0);
+      ASSERT_EQ(nr_bap_entity_handle_rx_pdu(&ent, 0x004u, 2u, dl_pdu, sizeof(dl_pdu)), 0);
+      const auto t1 = std::chrono::steady_clock::now();
+      lat_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+    }
+    EXPECT_EQ(guard.allocs(), 0u);
+    EXPECT_EQ(guard.bytes_delta(), 0u);
+  }
+
+  std::sort(lat_us.begin(), lat_us.end());
+  const double p99 = lat_us[static_cast<size_t>(kIters * 99 / 100)];
+  EXPECT_LT(p99, 200.0);
+
+  nr_bap_stats_t st = {};
+  nr_bap_entity_get_stats(&ent, &st);
+  EXPECT_EQ(st.tx_data_pdus, static_cast<uint64_t>(2 * kIters));
+  EXPECT_EQ(st.rx_local_sdus, static_cast<uint64_t>(2 * kIters));
+
+  nr_bap_entity_destroy(&ent);
 }
 
 } // namespace

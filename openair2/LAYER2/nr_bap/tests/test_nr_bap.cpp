@@ -1543,6 +1543,263 @@ TEST(nr_bap_tun_miab, MultiIpTransitionAndHostRoutes)
   nr_bap_entity_destroy(&bap);
 }
 
+TEST(nr_bap_entity, DualParentDscpSplitAndFastSubMsFailover)
+{
+  MockEntityCtx ctx;
+  nr_bap_entity_t ent;
+  nr_bap_entity_config_t cfg = make_default_cfg(0x002u, NR_BAP_ROLE_IAB_MT);
+  cfg.has_default_ul = true;
+  cfg.default_ul_routing_id = {0x001u, 0u};
+  cfg.default_ul_next_hop = 0x001u;
+  cfg.default_ul_bh_rlc_ch = 1u;
+  cfg.bap_ctrl_pdu_ch = 1u;
+
+  const nr_bap_entity_callbacks_t cbs = {
+      mock_tx_rlc_cb,
+      mock_rx_tun_cb,
+      &kMockCtrlCbs,
+      &ctx,
+      nullptr,
+      nullptr,
+  };
+  ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+
+  // Dual paths to Donor 0x001: path 0 via MCG parent 0x001, path 1 via SCG parent 0x004
+  const nr_bap_routing_id_t rid_mcg = {0x001u, 0u};
+  const nr_bap_routing_id_t rid_scg = {0x001u, 1u};
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &rid_mcg, 0x001u), 0);
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &rid_scg, 0x004u), 0);
+
+  nr_bap_traffic_map_entry_t tmap_mcg = {};
+  tmap_mcg.dst_ip.prefix_len = 0u;
+  tmap_mcg.num_dscp = 1u;
+  tmap_mcg.dscp_list[0] = 46u;
+  tmap_mcg.routing_id = rid_mcg;
+  tmap_mcg.next_hop = 0x001u;
+  tmap_mcg.egress_ch = 1u;
+  tmap_mcg.valid = true;
+  ASSERT_EQ(nr_bap_entity_add_traffic_map_ip(&ent, &tmap_mcg), 0);
+
+  nr_bap_traffic_map_entry_t tmap_scg = {};
+  tmap_scg.dst_ip.prefix_len = 0u;
+  tmap_scg.num_dscp = 1u;
+  tmap_scg.dscp_list[0] = 0u;
+  tmap_scg.routing_id = rid_scg;
+  tmap_scg.next_hop = 0x004u;
+  tmap_scg.egress_ch = 2u;
+  tmap_scg.valid = true;
+  ASSERT_EQ(nr_bap_entity_add_traffic_map_ip(&ent, &tmap_scg), 0);
+
+  // Build minimal IPv4 packets with DSCP 46 (EF -> MCG 0x001) and DSCP 0 (BE -> SCG 0x004)
+  uint8_t pkt_ef[28] = {0x45, static_cast<uint8_t>(46u << 2), 0x00, 28, 0, 1, 0, 0, 64, 17, 0, 0,
+                        10,   53,                              3,    10, 10, 53, 1, 10};
+  uint8_t pkt_be[28] = {0x45, 0x00, 0x00, 28, 0, 2, 0, 0, 64, 17, 0, 0, 10, 53, 4, 10, 10, 53, 2, 11};
+
+  ASSERT_EQ(nr_bap_entity_handle_tx_sdu(&ent, pkt_ef, sizeof(pkt_ef)), 0);
+  ASSERT_EQ(nr_bap_entity_handle_tx_sdu(&ent, pkt_be, sizeof(pkt_be)), 0);
+  ASSERT_EQ(ctx.tx_pdus.size(), 2u);
+  EXPECT_EQ(ctx.tx_pdus[0].next_hop, 0x001u);
+  EXPECT_EQ(ctx.tx_pdus[1].next_hop, 0x004u);
+
+  // Atomic BH RLF on MCG parent 0x001: immediately reroutes subsequent DSCP-46 SDU to SCG 0x004
+  EXPECT_TRUE(nr_bap_entity_has_alternate_up_path(&ent, 0x001u));
+  ASSERT_EQ(nr_bap_entity_trigger_bh_rlf(&ent, 0x001u), 0);
+  EXPECT_FALSE(nr_bap_atomic_load(&ent.link_up[0x001u], nr_bap_mo_acquire));
+  EXPECT_TRUE(nr_bap_atomic_load(&ent.link_up[0x004u], nr_bap_mo_acquire));
+
+  ASSERT_EQ(nr_bap_entity_handle_tx_sdu(&ent, pkt_ef, sizeof(pkt_ef)), 0);
+  ASSERT_EQ(ctx.tx_pdus.size(), 3u);
+  EXPECT_EQ(ctx.tx_pdus[2].next_hop, 0x004u);
+
+  // Recover MCG 0x001, then fail SCG 0x004: DSCP-0 reroutes immediately to MCG 0x001
+  ASSERT_EQ(nr_bap_entity_trigger_bh_rlf_recovery(&ent, 0x001u), 0);
+  EXPECT_TRUE(nr_bap_entity_has_alternate_up_path(&ent, 0x004u));
+  ASSERT_EQ(nr_bap_entity_trigger_bh_rlf(&ent, 0x004u), 0);
+  ASSERT_EQ(nr_bap_entity_handle_tx_sdu(&ent, pkt_be, sizeof(pkt_be)), 0);
+  ASSERT_EQ(ctx.tx_pdus.size(), 4u);
+  EXPECT_EQ(ctx.tx_pdus[3].next_hop, 0x001u);
+
+  nr_bap_entity_destroy(&ent);
+}
+
+/*
+ * Stage B2 (REQ-IAB-NRDC-001): Cross-donor MCG (0x001) cut with ONLY (dst=0x00a, path=1)->0x00a
+ * SCG route must:
+ *  1) return true from nr_bap_entity_has_alternate_up_path(ent, 0x001),
+ *  2) reroute UL F1-C (10.53.1.10) & F1-U (10.53.2.11) SDUs to next_hop=0x00a in <1ms,
+ *  3) rewrite the 3B BAP header to (dst=0x00a, path=1).
+ */
+TEST(nr_bap_entity, McgCutCrossDonorScgRouteAndHeaderRewriteFailover)
+{
+  MockEntityCtx ctx;
+  nr_bap_entity_t ent;
+  nr_bap_entity_config_t cfg = make_default_cfg(0x002u, NR_BAP_ROLE_IAB_MT);
+  cfg.has_default_ul = true;
+  cfg.default_ul_routing_id = {0x001u, 0u};
+  cfg.default_ul_next_hop = 0x001u;
+  cfg.default_ul_bh_rlc_ch = 1u;
+  cfg.bap_ctrl_pdu_ch = 1u;
+
+  const nr_bap_entity_callbacks_t cbs = {
+      mock_tx_rlc_cb,
+      mock_rx_tun_cb,
+      &kMockCtrlCbs,
+      &ctx,
+      nullptr,
+      nullptr,
+  };
+  ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+
+  const nr_bap_routing_id_t rid_mcg = {0x001u, 0u};
+  const nr_bap_routing_id_t rid_scg = {0x00au, 1u};
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &rid_mcg, 0x001u), 0);
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &rid_scg, 0x00au), 0);
+  ASSERT_EQ(nr_bap_entity_configure_secondary_ul(&ent, &rid_scg, 0x00au, 1u), 0);
+
+  nr_bap_traffic_map_entry_t tmap_f1c = {};
+  ASSERT_EQ(inet_pton(AF_INET, "10.53.1.10", tmap_f1c.dst_ip.bytes), 1);
+  tmap_f1c.dst_ip.is_ipv6 = false;
+  tmap_f1c.dst_ip.prefix_len = 32u;
+  tmap_f1c.routing_id = rid_mcg;
+  tmap_f1c.next_hop = 0x001u;
+  tmap_f1c.egress_ch = 1u;
+  tmap_f1c.valid = true;
+  ASSERT_EQ(nr_bap_entity_add_traffic_map_ip(&ent, &tmap_f1c), 0);
+
+  nr_bap_traffic_map_entry_t tmap_f1u = {};
+  ASSERT_EQ(inet_pton(AF_INET, "10.53.2.11", tmap_f1u.dst_ip.bytes), 1);
+  tmap_f1u.dst_ip.is_ipv6 = false;
+  tmap_f1u.dst_ip.prefix_len = 32u;
+  tmap_f1u.routing_id = rid_mcg;
+  tmap_f1u.next_hop = 0x001u;
+  tmap_f1u.egress_ch = 1u;
+  tmap_f1u.valid = true;
+  ASSERT_EQ(nr_bap_entity_add_traffic_map_ip(&ent, &tmap_f1u), 0);
+
+  uint8_t pkt_f1c[28] = {0x45, 0x00, 0x00, 28, 0, 1, 0, 0, 64, 132, 0, 0, 10, 53, 3, 10, 10, 53, 1, 10};
+  uint8_t pkt_f1u[28] = {0x45, 0x00, 0x00, 28, 0, 2, 0, 0, 64, 17, 0, 0, 10, 53, 3, 11, 10, 53, 2, 11};
+
+  // Before cut: MCG path 0x001 carries both F1-C & F1-U
+  ASSERT_EQ(nr_bap_entity_handle_tx_sdu(&ent, pkt_f1c, sizeof(pkt_f1c)), 0);
+  ASSERT_EQ(ctx.tx_pdus.size(), 1u);
+  EXPECT_EQ(ctx.tx_pdus[0].next_hop, 0x001u);
+
+  // MCG 0x001 goes DOWN -> alternate cross-donor SCG path 0x00a MUST be detected
+  EXPECT_TRUE(nr_bap_entity_has_alternate_up_path(&ent, 0x001u));
+  ASSERT_EQ(nr_bap_entity_trigger_bh_rlf(&ent, 0x001u), 0);
+  EXPECT_FALSE(nr_bap_atomic_load(&ent.link_up[0x001u], nr_bap_mo_acquire));
+  EXPECT_TRUE(nr_bap_atomic_load(&ent.link_up[0x00au], nr_bap_mo_acquire));
+  EXPECT_TRUE(nr_bap_entity_has_alternate_up_path(&ent, 0x001u));
+
+  // UL F1-C (10.53.1.10) & F1-U (10.53.2.11) reroute via next_hop=0x00a with rewritten BAP header (0x00a, path=1)
+  ASSERT_EQ(nr_bap_entity_handle_tx_sdu(&ent, pkt_f1c, sizeof(pkt_f1c)), 0);
+  ASSERT_EQ(nr_bap_entity_handle_tx_sdu(&ent, pkt_f1u, sizeof(pkt_f1u)), 0);
+  ASSERT_EQ(ctx.tx_pdus.size(), 3u);
+  for (size_t i = 1; i <= 2; ++i) {
+    EXPECT_EQ(ctx.tx_pdus[i].next_hop, 0x00au);
+    EXPECT_EQ(ctx.tx_pdus[i].egress_ch, 1u);
+    nr_bap_data_hdr_t hdr = {};
+    ASSERT_EQ(nr_bap_decode_data_hdr(ctx.tx_pdus[i].pdu.data(), ctx.tx_pdus[i].pdu.size(), &hdr), 0);
+    EXPECT_EQ(hdr.routing_id.bap_address, 0x00au);
+    EXPECT_EQ(hdr.routing_id.path_id, 1u);
+  }
+  EXPECT_EQ(ent.stats.rerouted_pdus, 2u);
+
+  nr_bap_entity_destroy(&ent);
+}
+
+TEST(nr_bap_entity, DscpOffloadWildcardPrefix0AndNextHopRemoval)
+{
+  MockEntityCtx ctx;
+  nr_bap_entity_t ent;
+  nr_bap_entity_config_t cfg = make_default_cfg(0x002u, NR_BAP_ROLE_IAB_MT);
+  cfg.has_default_ul = true;
+  cfg.default_ul_routing_id = {0x001u, 0u};
+  cfg.default_ul_next_hop = 0x001u;
+  cfg.default_ul_bh_rlc_ch = 1u;
+  cfg.bap_ctrl_pdu_ch = 1u;
+
+  const nr_bap_entity_callbacks_t cbs = {
+      mock_tx_rlc_cb,
+      mock_rx_tun_cb,
+      &kMockCtrlCbs,
+      &ctx,
+      nullptr,
+      nullptr,
+  };
+  ASSERT_EQ(nr_bap_entity_init(&ent, &cfg, &cbs), 0);
+
+  const nr_bap_routing_id_t rid_mcg = {0x001u, 0u};
+  const nr_bap_routing_id_t rid_scg = {0x00au, 1u};
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &rid_mcg, 0x001u), 0);
+  ASSERT_EQ(nr_bap_entity_add_route(&ent, &rid_scg, 0x00au), 0);
+  ASSERT_EQ(nr_bap_entity_configure_secondary_ul(&ent, &rid_scg, 0x00au, 2u), 0);
+
+  // Wildcard prefix_len=0 DSCP offload rule (EF=46, AF41=34, AF31=26) must match CU-UP 10.53.2.11!
+  nr_bap_traffic_map_entry_t dscp_rule = {};
+  dscp_rule.valid = true;
+  dscp_rule.dst_ip.is_ipv6 = false;
+  dscp_rule.dst_ip.prefix_len = 0u;
+  dscp_rule.routing_id = rid_scg;
+  dscp_rule.next_hop = 0x00au;
+  dscp_rule.egress_ch = 2u;
+  dscp_rule.num_dscp = 3u;
+  dscp_rule.dscp_list[0] = 46u;
+  dscp_rule.dscp_list[1] = 34u;
+  dscp_rule.dscp_list[2] = 26u;
+  ASSERT_EQ(nr_bap_entity_add_traffic_map_ip(&ent, &dscp_rule), 0);
+
+  // Re-adding identical selector updates in-place instead of appending duplicate
+  dscp_rule.egress_ch = 3u;
+  ASSERT_EQ(nr_bap_entity_add_traffic_map_ip(&ent, &dscp_rule), 0);
+
+  auto make_gtpu_pkt = [](uint8_t dscp) {
+    std::vector<uint8_t> pkt(28, 0);
+    pkt[0] = 0x45;
+    pkt[1] = static_cast<uint8_t>((dscp & 0x3Fu) << 2);
+    pkt[3] = 28;
+    pkt[8] = 64;
+    pkt[9] = 17;
+    pkt[12] = 10;
+    pkt[13] = 53;
+    pkt[14] = 3;
+    pkt[15] = 11;
+    pkt[16] = 10;
+    pkt[17] = 53;
+    pkt[18] = 2;
+    pkt[19] = 11;
+    return pkt;
+  };
+
+  for (uint8_t dscp : {46u, 34u, 26u}) {
+    auto p = make_gtpu_pkt(dscp);
+    ASSERT_EQ(nr_bap_entity_handle_tx_sdu(&ent, p.data(), p.size()), 0);
+  }
+  auto p0 = make_gtpu_pkt(0u);
+  ASSERT_EQ(nr_bap_entity_handle_tx_sdu(&ent, p0.data(), p0.size()), 0);
+
+  ASSERT_EQ(ctx.tx_pdus.size(), 4u);
+  for (size_t i = 0; i < 3u; ++i) {
+    EXPECT_EQ(ctx.tx_pdus[i].next_hop, 0x00au);
+    EXPECT_EQ(ctx.tx_pdus[i].egress_ch, 3u);
+    nr_bap_data_hdr_t hdr = {};
+    ASSERT_EQ(nr_bap_decode_data_hdr(ctx.tx_pdus[i].pdu.data(), ctx.tx_pdus[i].pdu.size(), &hdr), 0);
+    EXPECT_EQ(hdr.routing_id.bap_address, 0x00au);
+    EXPECT_EQ(hdr.routing_id.path_id, 1u);
+  }
+  EXPECT_EQ(ctx.tx_pdus[3].next_hop, 0x001u);
+  EXPECT_EQ(ctx.tx_pdus[3].egress_ch, 1u);
+
+  // Removing SCG traffic map by next_hop clears DSCP rule without affecting default MCG UL
+  ASSERT_EQ(nr_bap_entity_remove_traffic_map_by_next_hop(&ent, 0x00au), 0);
+  auto p46 = make_gtpu_pkt(46u);
+  ASSERT_EQ(nr_bap_entity_handle_tx_sdu(&ent, p46.data(), p46.size()), 0);
+  ASSERT_EQ(ctx.tx_pdus.size(), 5u);
+  EXPECT_EQ(ctx.tx_pdus[4].next_hop, 0x001u);
+
+  nr_bap_entity_destroy(&ent);
+}
+
 } // namespace
 
 int main(int argc, char **argv)

@@ -41,6 +41,7 @@ static_assert(sizeof(iab_ipc_timing_sync_t) == 24, "iab_ipc_timing_sync_t ABI si
 static_assert(sizeof(iab_ipc_tdd_hsna_cfg_t) == 484, "iab_ipc_tdd_hsna_cfg_t ABI size");
 static_assert(sizeof(iab_ipc_pre_bsr_trigger_t) == 8, "iab_ipc_pre_bsr_trigger_t ABI size");
 static_assert(sizeof(iab_ipc_bh_rlf_event_t) == 8, "iab_ipc_bh_rlf_event_t ABI size");
+static_assert(sizeof(iab_ipc_scg_status_t) == 16, "iab_ipc_scg_status_t ABI size");
 static_assert(sizeof(iab_shm_slot_t) == 2112, "iab_shm_slot_t ABI size");
 static_assert(offsetof(iab_shm_slot_t, data) == 64, "iab_shm_slot_t data offset");
 static_assert(offsetof(iab_shm_spsc_ring_t, write_idx) == 0, "write_idx offset");
@@ -1189,6 +1190,68 @@ TEST(NrBapIpcTest, ShmRingLatencyTimestampAndBackwardCompatZeroSkip)
   close(efds[1]);
   close(cfd);
   nr_bap_ipc_stop(&srv);
+}
+
+TEST(NrBapIpcTest, ScgStatusMsg16ByteRoundTrip)
+{
+  char tmp_dir[] = "/tmp/iab_ipc_scg_XXXXXX";
+  ASSERT_NE(mkdtemp(tmp_dir), nullptr);
+  char uds_path[108] = {};
+  snprintf(uds_path, sizeof(uds_path), "%s/bap.sock", tmp_dir);
+
+  nr_bap_ipc_callbacks_t cbs = {};
+  nr_bap_ipc_server_t srv;
+  ASSERT_EQ(nr_bap_ipc_start(&srv, uds_path, &cbs), 0);
+
+  const int cfd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+  ASSERT_GE(cfd, 0);
+  struct sockaddr_un addr = {};
+  addr.sun_family = AF_UNIX;
+  snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", uds_path);
+  ASSERT_EQ(connect(cfd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)), 0);
+
+  // Wait briefly for server accept
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+  uint32_t f1c_be = 0, f1u_be = 0;
+  ASSERT_EQ(inet_pton(AF_INET, "10.53.4.10", &f1c_be), 1);
+  ASSERT_EQ(inet_pton(AF_INET, "10.53.4.11", &f1u_be), 1);
+
+  iab_ipc_scg_status_t scg = {};
+  scg.scg_parent_bap_address = 0x004u;
+  scg.scg_donor_bap_address = 0x001u;
+  scg.scg_f1c_ipv4_be = f1c_be;
+  scg.scg_f1u_ipv4_be = f1u_be;
+  scg.active = 1u;
+  scg.link_up = 1u;
+  ASSERT_EQ(nr_bap_ipc_send_scg_status(&srv, &scg), 0);
+
+  struct pollfd pfd = {.fd = cfd, .events = POLLIN, .revents = 0};
+  ASSERT_GT(poll(&pfd, 1, 2000), 0);
+  uint8_t buf[64] = {};
+  const ssize_t n = recv(cfd, buf, sizeof(buf), 0);
+  ASSERT_EQ(n, static_cast<ssize_t>(sizeof(iab_ipc_hdr_t) + sizeof(iab_ipc_scg_status_t)));
+
+  iab_ipc_hdr_t hdr = {};
+  memcpy(&hdr, buf, sizeof(hdr));
+  EXPECT_EQ(hdr.magic, IAB_IPC_MAGIC);
+  EXPECT_EQ(hdr.version, IAB_IPC_VERSION);
+  EXPECT_EQ(hdr.msg_type, IAB_IPC_MSG_SCG_STATUS);
+  EXPECT_EQ(hdr.payload_len, 16u);
+
+  iab_ipc_scg_status_t rx = {};
+  memcpy(&rx, buf + sizeof(hdr), sizeof(rx));
+  EXPECT_EQ(rx.scg_parent_bap_address, 0x004u);
+  EXPECT_EQ(rx.scg_donor_bap_address, 0x001u);
+  EXPECT_EQ(rx.scg_f1c_ipv4_be, f1c_be);
+  EXPECT_EQ(rx.scg_f1u_ipv4_be, f1u_be);
+  EXPECT_EQ(rx.active, 1u);
+  EXPECT_EQ(rx.link_up, 1u);
+
+  close(cfd);
+  nr_bap_ipc_stop(&srv);
+  unlink(uds_path);
+  rmdir(tmp_dir);
 }
 
 } // namespace

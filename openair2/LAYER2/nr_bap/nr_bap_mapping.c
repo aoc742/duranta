@@ -147,6 +147,23 @@ int nr_bap_traffic_map_add_ip(nr_bap_traffic_map_table_t *tbl, const nr_bap_traf
       return -EINVAL;
     }
   }
+  for (size_t i = 0; i < tbl->num_ip_entries; ++i) {
+    nr_bap_traffic_map_entry_t *cur = &tbl->ip_entries[i];
+    if (!cur->valid) {
+      continue;
+    }
+    if (cur->dst_ip.is_ipv6 == entry->dst_ip.is_ipv6
+        && cur->dst_ip.prefix_len == entry->dst_ip.prefix_len
+        && memcmp(cur->dst_ip.bytes, entry->dst_ip.bytes, entry->dst_ip.is_ipv6 ? 16u : 4u) == 0
+        && cur->has_flow_label == entry->has_flow_label
+        && (!entry->has_flow_label || cur->ipv6_flow_label == entry->ipv6_flow_label)
+        && cur->num_dscp == entry->num_dscp
+        && (entry->num_dscp == 0 || memcmp(cur->dscp_list, entry->dscp_list, entry->num_dscp) == 0)) {
+      *cur = *entry;
+      cur->valid = true;
+      return 0;
+    }
+  }
   if (tbl->num_ip_entries >= NR_BAP_MAX_TRAFFIC_MAP_ENTRIES) {
     return -ENOSPC;
   }
@@ -154,6 +171,30 @@ int nr_bap_traffic_map_add_ip(nr_bap_traffic_map_table_t *tbl, const nr_bap_traf
   tbl->ip_entries[tbl->num_ip_entries].valid = true;
   tbl->num_ip_entries++;
   return 0;
+}
+
+size_t nr_bap_traffic_map_remove_by_next_hop(nr_bap_traffic_map_table_t *tbl, uint16_t next_hop)
+{
+  if (tbl == NULL) {
+    return 0u;
+  }
+  size_t removed = 0u;
+  size_t write_idx = 0u;
+  for (size_t i = 0; i < tbl->num_ip_entries; ++i) {
+    if (tbl->ip_entries[i].valid && tbl->ip_entries[i].next_hop == next_hop) {
+      ++removed;
+      continue;
+    }
+    if (write_idx != i) {
+      tbl->ip_entries[write_idx] = tbl->ip_entries[i];
+    }
+    ++write_idx;
+  }
+  for (size_t i = write_idx; i < tbl->num_ip_entries; ++i) {
+    memset(&tbl->ip_entries[i], 0, sizeof(tbl->ip_entries[i]));
+  }
+  tbl->num_ip_entries = write_idx;
+  return removed;
 }
 
 void nr_bap_traffic_map_clear_ip(nr_bap_traffic_map_table_t *tbl)
