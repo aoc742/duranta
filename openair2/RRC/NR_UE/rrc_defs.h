@@ -69,7 +69,20 @@ typedef struct nr_iab_bh_ch_map_s {
   uint16_t bh_rlc_ch_id;
   logical_chan_id_t bh_lcid;
   uint16_t peer_bap_addr;
+  uint8_t cg_id; /* 0 = MCG, 1 = SCG */
 } nr_iab_bh_ch_map_t;
+
+typedef struct nr_iab_cg_timing_s {
+  uint64_t last_ta_ns;
+  uint16_t last_sfn;
+  uint16_t last_slot;
+  uint16_t last_t_delta_slots;
+  int64_t last_t_delta_ns;
+  int64_t last_t_offset_2_ns;
+  bool has_ta_update;
+  bool has_t_delta;
+  bool has_t_offset_2;
+} nr_iab_cg_timing_t;
 
 typedef struct nr_iab_resource_cfg_entry_s {
   bool active;
@@ -88,6 +101,7 @@ typedef struct nr_iab_ip_addr_entry_s {
   char ip_str[INET6_ADDRSTRLEN];
   uint8_t prefix_len;
   bool is_ipv4;
+  bool is_scg;
   uint32_t ipv4_be;
   uint8_t usage_mask; /* bit0: f1_C, bit1: f1_U */
 } nr_iab_ip_addr_entry_t;
@@ -151,6 +165,29 @@ typedef struct nr_iab_mt_ctx_s {
   bool has_ta_update;
   bool has_t_delta;
   bool has_t_offset_2;
+  nr_iab_cg_timing_t cg_timing[2];
+  IAB_IPC_ATOMIC(uint8_t) active_timing_cg_id;
+  IAB_IPC_ATOMIC(uint8_t) peer_cg_ue_id[NR_BAP_MAX_ADDRESS + 1];
+  bool nrdc_enabled;
+  bool simultaneous_rx_tx_multiple_parents;
+  bool nrdc_scg_active;
+  uint16_t scg_peer_bap_address;
+  uint16_t scg_donor_bap_address;
+  uint16_t scg_ul_path_id;
+  uint16_t scg_ul_bh_rlc_ch;
+  bool has_scg_f1c_ipv4;
+  uint32_t scg_f1c_ipv4_be;
+  bool has_scg_f1u_ipv4;
+  uint32_t scg_f1u_ipv4_be;
+  uint32_t fast_rlf_ms;
+  bool cg_link_failed[2];
+  bool cg_rlf_reported[2];
+  uint32_t cg_silent_frames[2];
+  bool mcg_failure_sent;
+  bool scg_failure_sent;
+  uint8_t pending_scg_response_buf[64];
+  size_t pending_scg_response_len;
+  bool has_pending_scg_response;
   nr_bap_ipsec_config_t ipsec_cfg;
   nr_bap_ipsec_state_t ipsec_state;
   char ipc_uds_path[IAB_IPC_UDS_PATH_MAX];
@@ -337,9 +374,16 @@ typedef struct NR_UE_RRC_INST_s {
   NR_RB_status_t Srb[NR_NUM_SRB];
   NR_RB_status_t status_DRBs[MAX_DRBS_PER_UE];
   bool active_RLC_entity[NR_MAX_NUM_LCID];
+  bool active_RLC_entity_scg[NR_MAX_NUM_LCID];
 
   /* KgNB as computed from parameters within USIM card */
   uint8_t kgnb[32];
+  /* S-KgNB for NR-DC SCG derived per 3GPP TS 33.501 Annex A.16 */
+  uint8_t s_kgnb[32];
+  bool has_s_kgnb;
+  NR_CipheringAlgorithm_t scg_cipheringAlgorithm;
+  e_NR_IntegrityProtAlgorithm scg_integrityProtAlgorithm;
+  bool has_scg_security_algos;
   /* Used integrity/ciphering algorithms */
   //RRC_LIST_TYPE(NR_SecurityAlgorithmConfig_t, NR_SecurityAlgorithmConfig) SecurityAlgorithmConfig_list;
   NR_CipheringAlgorithm_t  cipheringAlgorithm;
@@ -369,7 +413,7 @@ typedef struct NR_UE_RRC_INST_s {
   bool is_NTN_UE;
   NR_NTN_Config_r17_t *target_ntncfg;
   bool process_target_ntncfg;
-  notifiedFIFO_t *mac_input_nf;
+  notifiedFIFO_t *mac_input_nf[2];
   /* NAS PDU deferred until UL-DCCH exists: consumed in RRCSetupComplete/RRCResumeComplete dedicatedNAS-Message */
   as_nas_info_t pending_initial_nas;
   /// source PCell snapshot, to revert back to the source PCell upon T304 expiry (TS 38.331 5.3.5.8.3)

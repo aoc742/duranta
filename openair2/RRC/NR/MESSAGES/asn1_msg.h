@@ -142,6 +142,13 @@ int do_nrMeasurementReport_SA(long trigger_to_measid,
 int do_NR_RRCReconfigurationComplete_for_nsa(uint8_t *buffer, size_t buffer_size, NR_RRC_TransactionIdentifier_t Transaction_id);
 
 int do_NR_RRCReconfigurationComplete(uint8_t *buffer, size_t buffer_size, const uint8_t Transaction_id);
+int do_NR_RRCReconfigurationComplete_nrdc(uint8_t *buffer,
+                                          size_t buffer_size,
+                                          const uint8_t Transaction_id,
+                                          const uint8_t *nr_scg_response_buf,
+                                          size_t nr_scg_response_len);
+int do_SCGFailureInformation_r16(uint8_t *buffer, size_t buffer_size, long failure_type, long failure_type_v1610);
+int do_MCGFailureInformation_r16(uint8_t *buffer, size_t buffer_size, long failure_type_r16);
 
 byte_array_t do_NR_DLInformationTransfer(uint8_t Transaction_id, uint32_t pdu_length, uint8_t *pdu_buffer);
 

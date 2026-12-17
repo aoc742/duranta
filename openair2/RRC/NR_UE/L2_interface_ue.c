@@ -10,26 +10,45 @@
 #include "assertions.h"
 #include "LAYER2/NR_MAC_COMMON/nr_mac.h"
 #include "openair2/LAYER2/NR_MAC_UE/mac_proto.h"
+#include "executables/nr-uesoftmodem.h"
 
 typedef uint32_t channel_t;
 
+static inline instance_t l2_target_rrc_instance(const module_id_t mod_id, int *out_gnb_index)
+{
+  const nrUE_params_t *p = get_nrUE_params();
+  if (p && p->nrdc_enabled && mod_id > 0) {
+    if (out_gnb_index)
+      *out_gnb_index = (int)mod_id;
+    return 0;
+  }
+  if (out_gnb_index)
+    *out_gnb_index = 0;
+  return GNB_MODULE_ID_TO_INSTANCE(mod_id);
+}
+
 void nr_mac_rrc_meas_ind_ue(module_id_t module_id, uint32_t gNB_index, uint16_t Nid_cell, bool csi_meas, bool is_neighboring_cell, int rsrp_dBm)
 {
+  int nrdc_gnb_idx = 0;
+  const instance_t target_inst = l2_target_rrc_instance(module_id, &nrdc_gnb_idx);
   MessageDef *message_p = itti_alloc_new_message(TASK_MAC_UE, 0, NR_RRC_MAC_MEAS_DATA_IND);
-  NR_RRC_MAC_MEAS_DATA_IND(message_p).gnb_index = gNB_index;
+  NR_RRC_MAC_MEAS_DATA_IND(message_p).gnb_index = (nrdc_gnb_idx > 0) ? (uint8_t)nrdc_gnb_idx : (uint8_t)gNB_index;
   NR_RRC_MAC_MEAS_DATA_IND(message_p).Nid_cell = Nid_cell;
   NR_RRC_MAC_MEAS_DATA_IND(message_p).is_csi_meas = csi_meas;
   NR_RRC_MAC_MEAS_DATA_IND(message_p).is_neighboring_cell = is_neighboring_cell;
   NR_RRC_MAC_MEAS_DATA_IND(message_p).rsrp_dBm = rsrp_dBm;
-  itti_send_msg_to_task(TASK_RRC_NRUE, GNB_MODULE_ID_TO_INSTANCE(module_id), message_p);
+  itti_send_msg_to_task(TASK_RRC_NRUE, target_inst, message_p);
 }
 
 void nr_mac_rrc_sync_ind(const module_id_t module_id, const frame_t frame, const bool in_sync)
 {
+  int gnb_index = 0;
+  const instance_t target_inst = l2_target_rrc_instance(module_id, &gnb_index);
   MessageDef *message_p = itti_alloc_new_message(TASK_MAC_UE, 0, NR_RRC_MAC_SYNC_IND);
   NR_RRC_MAC_SYNC_IND (message_p).frame = frame;
   NR_RRC_MAC_SYNC_IND (message_p).in_sync = in_sync;
-  itti_send_msg_to_task(TASK_RRC_NRUE, GNB_MODULE_ID_TO_INSTANCE(module_id), message_p);
+  NR_RRC_MAC_SYNC_IND (message_p).gnb_index = gnb_index;
+  itti_send_msg_to_task(TASK_RRC_NRUE, target_inst, message_p);
 }
 
 void nr_mac_rrc_data_ind_ue(const module_id_t module_id,
@@ -72,14 +91,16 @@ void nr_mac_rrc_data_ind_ue(const module_id_t module_id,
       else {
         NR_RRC_MAC_BCCH_DATA_IND (message_p).sdu_size = 0;
       }
+      int nrdc_gnb_idx = 0;
+      const instance_t target_inst = l2_target_rrc_instance(module_id, &nrdc_gnb_idx);
       NR_RRC_MAC_BCCH_DATA_IND (message_p).hfn = hfn;
       NR_RRC_MAC_BCCH_DATA_IND (message_p).frame = frame; //frameP
       NR_RRC_MAC_BCCH_DATA_IND (message_p).slot = slot;
-      NR_RRC_MAC_BCCH_DATA_IND (message_p).gnb_index = gNB_index;
+      NR_RRC_MAC_BCCH_DATA_IND (message_p).gnb_index = (nrdc_gnb_idx > 0) ? (uint8_t)nrdc_gnb_idx : gNB_index;
       NR_RRC_MAC_BCCH_DATA_IND (message_p).phycellid = cellid;
       NR_RRC_MAC_BCCH_DATA_IND (message_p).ssb_arfcn = arfcn;
       NR_RRC_MAC_BCCH_DATA_IND (message_p).is_bch = (channel == NR_BCCH_BCH);
-      itti_send_msg_to_task(TASK_RRC_NRUE, GNB_MODULE_ID_TO_INSTANCE(module_id), message_p);
+      itti_send_msg_to_task(TASK_RRC_NRUE, target_inst, message_p);
       break;
     case NR_SBCCH_SL_BCH:
       if (pdu_len > 0) {
@@ -161,40 +182,50 @@ void process_msg_rcc_to_mac(nr_mac_rrc_message_t *msg, int instance_id)
 
 void nr_mac_rrc_verification_failed(const module_id_t mod_id)
 {
+  const instance_t target_inst = l2_target_rrc_instance(mod_id, NULL);
   MessageDef *message_p = itti_alloc_new_message(TASK_MAC_UE, 0, NR_RRC_MAC_VERIFY);
   NR_RRC_MAC_VERIFY (message_p).L2_RRC_verification_failed = true;
-  itti_send_msg_to_task(TASK_RRC_NRUE, GNB_MODULE_ID_TO_INSTANCE(mod_id), message_p);
+  itti_send_msg_to_task(TASK_RRC_NRUE, target_inst, message_p);
 }
 
 void nr_mac_rrc_inactivity_timer_ind(const module_id_t mod_id)
 {
+  const instance_t target_inst = l2_target_rrc_instance(mod_id, NULL);
   MessageDef *message_p = itti_alloc_new_message(TASK_MAC_UE, 0, NR_RRC_MAC_INAC_IND);
   NR_RRC_MAC_INAC_IND (message_p).inactivity_timer_expired = true;
-  itti_send_msg_to_task(TASK_RRC_NRUE, GNB_MODULE_ID_TO_INSTANCE(mod_id), message_p);
+  itti_send_msg_to_task(TASK_RRC_NRUE, target_inst, message_p);
 }
 
 void nr_mac_rrc_msg3_ind(const module_id_t mod_id, const int rnti, bool prepare_payload)
 {
+  int gnb_index = 0;
+  const instance_t target_inst = l2_target_rrc_instance(mod_id, &gnb_index);
   MessageDef *message_p = itti_alloc_new_message(TASK_MAC_UE, 0, NR_RRC_MAC_MSG3_IND);
   NR_RRC_MAC_MSG3_IND (message_p).rnti = rnti;
+  NR_RRC_MAC_MSG3_IND (message_p).gnb_id = gnb_index;
   NR_RRC_MAC_MSG3_IND (message_p).prepare_payload = prepare_payload;
-  itti_send_msg_to_task(TASK_RRC_NRUE, GNB_MODULE_ID_TO_INSTANCE(mod_id), message_p);
+  itti_send_msg_to_task(TASK_RRC_NRUE, target_inst, message_p);
 }
 
 void nr_ue_rrc_timer_trigger(int instance, int hfn, int frame, int gnb_id)
 {
+  int nrdc_gnb_idx = 0;
+  const instance_t target_inst = l2_target_rrc_instance((module_id_t)instance, &nrdc_gnb_idx);
   MessageDef *message_p;
   message_p = itti_alloc_new_message(TASK_RRC_NRUE, 0, NRRRC_FRAME_PROCESS);
   NRRRC_FRAME_PROCESS(message_p).hfn = hfn;
   NRRRC_FRAME_PROCESS(message_p).frame = frame;
-  NRRRC_FRAME_PROCESS(message_p).gnb_id = gnb_id;
-  LOG_D(NR_MAC, "MAC/PHY send to RRC we have a new frame %d\n", frame);
-  itti_send_msg_to_task(TASK_RRC_NRUE, instance, message_p);
+  NRRRC_FRAME_PROCESS(message_p).gnb_id = (nrdc_gnb_idx > 0) ? nrdc_gnb_idx : gnb_id;
+  LOG_D(NR_MAC, "MAC/PHY send to RRC we have a new frame %d (gnb %d)\n", frame, NRRRC_FRAME_PROCESS(message_p).gnb_id);
+  itti_send_msg_to_task(TASK_RRC_NRUE, target_inst, message_p);
 }
 
 void nr_mac_rrc_ra_ind(const module_id_t mod_id, bool success)
 {
+  int gnb_index = 0;
+  const instance_t target_inst = l2_target_rrc_instance(mod_id, &gnb_index);
   MessageDef *message_p = itti_alloc_new_message(TASK_MAC_UE, 0, NR_RRC_MAC_RA_IND);
   NR_RRC_MAC_RA_IND (message_p).RA_succeeded = success;
-  itti_send_msg_to_task(TASK_RRC_NRUE, GNB_MODULE_ID_TO_INSTANCE(mod_id), message_p);
+  NR_RRC_MAC_RA_IND (message_p).gnb_index = gnb_index;
+  itti_send_msg_to_task(TASK_RRC_NRUE, target_inst, message_p);
 }

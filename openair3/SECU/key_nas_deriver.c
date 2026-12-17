@@ -338,6 +338,19 @@ void derive_skgNB(const uint8_t *keNB, const uint16_t sk_counter, uint8_t *skgNB
   kdf(keNB, data, 32, skgNB);
 }
 
+void nr_derive_s_kgnb(const uint8_t kgnb[32], const uint16_t sk_counter, uint8_t s_kgnb[32])
+{
+  uint8_t s[5] = {
+      0x79u,
+      (uint8_t)((sk_counter >> 8) & 0xffu),
+      (uint8_t)(sk_counter & 0xffu),
+      0x00u,
+      0x02u,
+  };
+  byte_array_t data = {.buf = s, .len = sizeof(s)};
+  kdf(kgnb, data, 32, s_kgnb);
+}
+
 /** @brief NH derivation function (A.10 3GPP TS 33.501)
  *  @param k_amf: input key
  *  @param sync_input: pointer to the newly derived KgNB for the initial NH derivation,

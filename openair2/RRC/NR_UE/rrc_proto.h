@@ -75,9 +75,16 @@ void nr_rrc_ue_decode_NR_SBCCH_SL_BCH_Message(NR_UE_RRC_INST_t *rrc,
                                               const uint16_t rx_slss_id);
 
 void nr_rrc_set_mac_queue(instance_t instance, notifiedFIFO_t *mac_input_nf);
+void nr_rrc_set_mac_queue_cg(instance_t instance, int cg_id, notifiedFIFO_t *mac_input_nf);
 
 /* 3GPP Rel-16/17/18 IAB-MT / mIAB-MT control plane helpers */
 void nr_rrc_set_iab_mt_mode(instance_t instance, bool is_iab_mt, bool is_miab_mt, bool allow_nas_pdu_session);
+void nr_rrc_set_iab_nrdc_config(instance_t instance,
+                                bool nrdc_enabled,
+                                int fast_rlf_ms,
+                                bool simultaneous_rx_tx);
+void nr_rrc_iab_nrdc_fast_rlf_tick(NR_UE_RRC_INST_t *rrc, int cg_id);
+void nr_rrc_iab_nrdc_mark_cg_activity(NR_UE_RRC_INST_t *rrc, int cg_id);
 bool nr_rrc_sib1_supports_iab(const NR_UE_RRC_INST_t *rrc,
                              const NR_SIB1_t *sib1,
                              const NR_PLMN_IdentityInfo_t **matched_plmn_info,

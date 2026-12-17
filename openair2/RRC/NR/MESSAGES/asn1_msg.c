@@ -801,11 +801,15 @@ int do_NR_RRCReconfigurationComplete_for_nsa(
 }
 
 //------------------------------------------------------------------------------
-int do_NR_RRCReconfigurationComplete(uint8_t *buffer, size_t buffer_size, const uint8_t Transaction_id)
+int do_NR_RRCReconfigurationComplete_nrdc(uint8_t *buffer,
+                                          size_t buffer_size,
+                                          const uint8_t Transaction_id,
+                                          const uint8_t *nr_scg_response_buf,
+                                          size_t nr_scg_response_len)
 //------------------------------------------------------------------------------
 {
   NR_UL_DCCH_Message_t ul_dcch_msg = {0};
-  ul_dcch_msg.message.present                     = NR_UL_DCCH_MessageType_PR_c1;
+  ul_dcch_msg.message.present = NR_UL_DCCH_MessageType_PR_c1;
   asn1cCalloc(ul_dcch_msg.message.choice.c1, c1);
   c1->present = NR_UL_DCCH_MessageType__c1_PR_rrcReconfigurationComplete;
   asn1cCalloc(c1->choice.rrcReconfigurationComplete, reconfComplete);
@@ -814,16 +818,88 @@ int do_NR_RRCReconfigurationComplete(uint8_t *buffer, size_t buffer_size, const 
   asn1cCalloc(reconfComplete->criticalExtensions.choice.rrcReconfigurationComplete, extension);
   extension->nonCriticalExtension = NULL;
   extension->lateNonCriticalExtension = NULL;
-  if ( LOG_DEBUGFLAG(DEBUG_ASN1) ) {
+
+  if (nr_scg_response_buf != NULL && nr_scg_response_len > 0) {
+    asn1cCalloc(extension->nonCriticalExtension, ext1530);
+    asn1cCalloc(ext1530->nonCriticalExtension, ext1560);
+    asn1cCalloc(ext1560->scg_Response, scg_resp);
+    scg_resp->present = NR_RRCReconfigurationComplete_v1560_IEs__scg_Response_PR_nr_SCG_Response;
+    OCTET_STRING_fromBuf(&scg_resp->choice.nr_SCG_Response, (const char *)nr_scg_response_buf, (int)nr_scg_response_len);
+  }
+
+  if (LOG_DEBUGFLAG(DEBUG_ASN1)) {
     xer_fprint(stdout, &asn_DEF_NR_UL_DCCH_Message, (void *)&ul_dcch_msg);
   }
 
   asn_enc_rval_t enc_rval = uper_encode_to_buffer(&asn_DEF_NR_UL_DCCH_Message, NULL, (void *)&ul_dcch_msg, buffer, buffer_size);
-  AssertFatal (enc_rval.encoded > 0, "ASN1 message encoding failed (%s, %lu)!\n",
-               enc_rval.failed_type->name, enc_rval.encoded);
-  LOG_I(NR_RRC,"rrcReconfigurationComplete Encoded %zd bits (%zd bytes)\n",enc_rval.encoded,(enc_rval.encoded+7)/8);
+  AssertFatal(enc_rval.encoded > 0,
+              "ASN1 message encoding failed (%s, %lu)!\n",
+              enc_rval.failed_type ? enc_rval.failed_type->name : "unknown",
+              enc_rval.encoded);
+  LOG_I(NR_RRC, "rrcReconfigurationComplete Encoded %zd bits (%zd bytes)\n", enc_rval.encoded, (enc_rval.encoded + 7) / 8);
   ASN_STRUCT_FREE_CONTENTS_ONLY(asn_DEF_NR_UL_DCCH_Message, &ul_dcch_msg);
-  return((enc_rval.encoded+7)/8);
+  return (int)((enc_rval.encoded + 7) / 8);
+}
+
+//------------------------------------------------------------------------------
+int do_NR_RRCReconfigurationComplete(uint8_t *buffer, size_t buffer_size, const uint8_t Transaction_id)
+//------------------------------------------------------------------------------
+{
+  return do_NR_RRCReconfigurationComplete_nrdc(buffer, buffer_size, Transaction_id, NULL, 0);
+}
+
+int do_SCGFailureInformation_r16(uint8_t *buffer, size_t buffer_size, long failure_type, long failure_type_v1610)
+{
+  if (!buffer || buffer_size == 0)
+    return -1;
+  NR_UL_DCCH_Message_t ul_dcch_msg = {0};
+  ul_dcch_msg.message.present = NR_UL_DCCH_MessageType_PR_c1;
+  asn1cCalloc(ul_dcch_msg.message.choice.c1, c1);
+  c1->present = NR_UL_DCCH_MessageType__c1_PR_scgFailureInformation;
+  asn1cCalloc(c1->choice.scgFailureInformation, scg_fail);
+  scg_fail->criticalExtensions.present = NR_SCGFailureInformation__criticalExtensions_PR_scgFailureInformation;
+  asn1cCalloc(scg_fail->criticalExtensions.choice.scgFailureInformation, ies);
+  asn1cCalloc(ies->failureReportSCG, report);
+  report->failureType = failure_type;
+  if (failure_type_v1610 >= 0) {
+    asn1cCalloc(report->ext1, ext1);
+    ext1->failureType_v1610 = CALLOC(1, sizeof(long));
+    *ext1->failureType_v1610 = failure_type_v1610;
+  }
+
+  asn_enc_rval_t enc_rval = uper_encode_to_buffer(&asn_DEF_NR_UL_DCCH_Message, NULL, (void *)&ul_dcch_msg, buffer, buffer_size);
+  ASN_STRUCT_FREE_CONTENTS_ONLY(asn_DEF_NR_UL_DCCH_Message, &ul_dcch_msg);
+  if (enc_rval.encoded <= 0) {
+    LOG_E(NR_RRC, "ASN1 encoding failed for SCGFailureInformation\n");
+    return -1;
+  }
+  return (int)((enc_rval.encoded + 7) / 8);
+}
+
+int do_MCGFailureInformation_r16(uint8_t *buffer, size_t buffer_size, long failure_type_r16)
+{
+  if (!buffer || buffer_size == 0)
+    return -1;
+  NR_UL_DCCH_Message_t ul_dcch_msg = {0};
+  ul_dcch_msg.message.present = NR_UL_DCCH_MessageType_PR_messageClassExtension;
+  asn1cCalloc(ul_dcch_msg.message.choice.messageClassExtension, mce);
+  mce->present = NR_UL_DCCH_MessageType__messageClassExtension_PR_c2;
+  asn1cCalloc(mce->choice.c2, c2);
+  c2->present = NR_UL_DCCH_MessageType__messageClassExtension__c2_PR_mcgFailureInformation_r16;
+  asn1cCalloc(c2->choice.mcgFailureInformation_r16, mcg_fail);
+  mcg_fail->criticalExtensions.present = NR_MCGFailureInformation_r16__criticalExtensions_PR_mcgFailureInformation_r16;
+  asn1cCalloc(mcg_fail->criticalExtensions.choice.mcgFailureInformation_r16, ies);
+  asn1cCalloc(ies->failureReportMCG_r16, report);
+  report->failureType_r16 = CALLOC(1, sizeof(long));
+  *report->failureType_r16 = failure_type_r16;
+
+  asn_enc_rval_t enc_rval = uper_encode_to_buffer(&asn_DEF_NR_UL_DCCH_Message, NULL, (void *)&ul_dcch_msg, buffer, buffer_size);
+  ASN_STRUCT_FREE_CONTENTS_ONLY(asn_DEF_NR_UL_DCCH_Message, &ul_dcch_msg);
+  if (enc_rval.encoded <= 0) {
+    LOG_E(NR_RRC, "ASN1 encoding failed for MCGFailureInformation-r16\n");
+    return -1;
+  }
+  return (int)((enc_rval.encoded + 7) / 8);
 }
 
 int do_RRCSetupComplete_iab(uint8_t *buffer,

@@ -34,6 +34,9 @@ void derive_key_nas(algorithm_type_dist_t nas_alg_type, uint8_t nas_enc_alg_id, 
 
 void derive_skgNB(const uint8_t *keNB, const uint16_t sk_counter, uint8_t *skgNB);
 
+/** @brief Derive S-KgNB for NR-DC (3GPP TS 33.501 Annex A.16, FC = 0x79). */
+void nr_derive_s_kgnb(const uint8_t kgnb[32], const uint16_t sk_counter, uint8_t s_kgnb[32]);
+
 void nr_derive_key(algorithm_type_dist_t alg_type, uint8_t alg_id, const uint8_t key[32], uint8_t out[16]);
 
 void nr_derive_key_ng_ran_star(uint16_t pci, uint64_t nr_arfcn_dl, const uint8_t key[32], uint8_t *key_ng_ran_star);
