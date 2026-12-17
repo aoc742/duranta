@@ -2050,6 +2050,20 @@ static void configure_timeAlignmentTimer(NR_timer_t *time_alignment_timer, NR_Ti
     nr_timer_start(time_alignment_timer);
 }
 
+static void reset_iab_dci_2_5_runtime_cfg(NR_UE_MAC_INST_t *mac)
+{
+  if (!mac)
+    return;
+  void (*saved_cb)(module_id_t, uint8_t, uint16_t, uint16_t, const void *, void *) = mac->iab_dci_2_5_cfg.on_iab_dci_2_5_cb;
+  void *saved_ud = mac->iab_dci_2_5_cfg.on_iab_dci_2_5_ctx;
+  memset(&mac->iab_dci_2_5_cfg, 0, sizeof(mac->iab_dci_2_5_cfg));
+  mac->iab_dci_2_5_cfg.ai_ss_id = -1;
+  mac->iab_dci_2_5_cfg.ai_coreset_id = -1;
+  mac->iab_dci_2_5_cfg.on_iab_dci_2_5_cb = saved_cb;
+  mac->iab_dci_2_5_cfg.on_iab_dci_2_5_ctx = saved_ud;
+  mac->sc_info.iab_dci_2_5_payload_size = 0;
+}
+
 void nr_rrc_mac_config_req_reset(module_id_t module_id, NR_UE_MAC_reset_cause_t cause)
 {
   NR_UE_MAC_INST_t *mac = get_mac_inst(module_id);
@@ -2062,6 +2076,7 @@ void nr_rrc_mac_config_req_reset(module_id_t module_id, NR_UE_MAC_reset_cause_t 
       reset_ra(mac, true);
       nr_ue_init_mac(mac);
       release_mac_configuration(mac, cause);
+      reset_iab_dci_2_5_runtime_cfg(mac);
       nr_ue_mac_default_configs(mac);
       // new sync but no target cell id -> -1
       nr_ue_send_synch_request(mac, module_id, 0, &sync_req);
@@ -2087,6 +2102,7 @@ void nr_rrc_mac_config_req_reset(module_id_t module_id, NR_UE_MAC_reset_cause_t 
       reset_mac_inst(mac);
       nr_ue_reset_sync_state(mac, false);
       release_mac_configuration(mac, cause);
+      reset_iab_dci_2_5_runtime_cfg(mac);
       memset(mac->scheduling_info.bh_lc_table, 0, sizeof(mac->scheduling_info.bh_lc_table));
       mac->scheduling_info.iab_ext_lcg_enabled = false;
       mac->state = UE_DETACHING;
@@ -2106,6 +2122,7 @@ void nr_rrc_mac_config_req_reset(module_id_t module_id, NR_UE_MAC_reset_cause_t 
       memset(mac->scheduling_info.bh_lc_table, 0, sizeof(mac->scheduling_info.bh_lc_table));
       mac->scheduling_info.iab_ext_lcg_enabled = false;
       release_mac_configuration(mac, cause);
+      reset_iab_dci_2_5_runtime_cfg(mac);
       nr_ue_mac_default_configs(mac);
       break;
     case UL_SYNC_LOST_T430_EXPIRED:
@@ -3202,10 +3219,14 @@ static uint16_t mac_extract_bh_rlc_ch_id(const BIT_STRING_t *bs)
   return (uint16_t)((((uint16_t)bs->buf[0]) << 8) | bs->buf[1]);
 }
 
-static void configure_iab_bh_channels(NR_UE_MAC_INST_t *mac, const NR_CellGroupConfig_t *cell_group_config)
+static bool configure_iab_bh_channels(NR_UE_MAC_INST_t *mac, const NR_CellGroupConfig_t *cell_group_config)
 {
+  bool has_iab = false;
   if (!mac || !cell_group_config || !cell_group_config->ext2)
-    return;
+    return false;
+
+  if (cell_group_config->ext2->bap_Address_r16)
+    has_iab = true;
 
   if (cell_group_config->ext2->bh_RLC_ChannelToReleaseList_r16) {
     for (int i = 0; i < cell_group_config->ext2->bh_RLC_ChannelToReleaseList_r16->list.count; i++) {
@@ -3267,6 +3288,7 @@ static void configure_iab_bh_channels(NR_UE_MAC_INST_t *mac, const NR_CellGroupC
 
       int rc = nr_mac_register_bh_lc(mac, lc_identity, ch_id, lcg, prio, pbr, bsz, sr_id);
       if (rc == 0) {
+        has_iab = true;
         LOG_I(NR_MAC,
               "[UE %d] Registered IAB BH-LC lcid=%u ch_id=%u lcg=%u prio=%ld sr_id=%d\n",
               mac->ue_id,
@@ -3280,6 +3302,7 @@ static void configure_iab_bh_channels(NR_UE_MAC_INST_t *mac, const NR_CellGroupC
       }
     }
   }
+  return has_iab;
 }
 
 void nr_rrc_mac_config_req_cg(module_id_t module_id,
@@ -3323,8 +3346,14 @@ void nr_rrc_mac_config_req_cg(module_id_t module_id,
   }
 
   configure_logicalChannelBearer(mac, cell_group_config->rlc_BearerToAddModList, cell_group_config->rlc_BearerToReleaseList);
-  configure_iab_bh_channels(mac, cell_group_config);
+  bool has_iab_bh = configure_iab_bh_channels(mac, cell_group_config);
   nr_mac_resume_bh_lcs(mac);
+  bool has_iab_res = (cell_group_config->ext4 && cell_group_config->ext4->iab_ResourceConfigToAddModList_r17);
+  if (has_iab_bh || has_iab_res) {
+    uint8_t default_gs[8] = {2, 2, 2, 2, 2, 2, 2, 2};
+    uint8_t scs = mac->current_UL_BWP ? (uint8_t)mac->current_UL_BWP->scs : 1;
+    nr_ue_trigger_desired_guard_symbols(mac, (uint8_t)mac->servCellIndex, scs, default_gs);
+  }
 
   if (ue_Capability) {
     mac->uecap_fs_ids = get_feature_set_ids(ue_Capability,
@@ -3364,4 +3393,91 @@ void nr_rrc_mac_config_req_meas(module_id_t module_id, const nr_neighbor_cell_in
 
   if (mac->if_module && mac->if_module->phy_config_request)
     mac->if_module->phy_config_request(&mac->phy_config);
+}
+
+void nr_rrc_mac_config_req_iab_tdd(module_id_t module_id, const nr_ue_iab_tdd_cfg_req_t *cfg)
+{
+  NR_UE_MAC_INST_t *mac = get_mac_inst(module_id);
+  if (!mac || !cfg)
+    return;
+  int ret = pthread_mutex_lock(&mac->if_mutex);
+  AssertFatal(!ret, "mutex failed %d\n", ret);
+
+  void (*saved_cb)(module_id_t, uint8_t, uint16_t, uint16_t, const void *, void *) = mac->iab_dci_2_5_cfg.on_iab_dci_2_5_cb;
+  void *saved_ud = mac->iab_dci_2_5_cfg.on_iab_dci_2_5_ctx;
+
+  memset(&mac->iab_dci_2_5_cfg, 0, sizeof(mac->iab_dci_2_5_cfg));
+  mac->iab_dci_2_5_cfg.configured = cfg->configured;
+  mac->iab_dci_2_5_cfg.ai_rnti = cfg->ai_rnti;
+  mac->iab_dci_2_5_cfg.dci_payload_size_iab = cfg->dci_payload_size_iab;
+  mac->iab_dci_2_5_cfg.ai_field_width_bits = cfg->ai_field_width_bits ? cfg->ai_field_width_bits : 4;
+  mac->iab_dci_2_5_cfg.position_in_dci_ai = cfg->position_in_dci_ai;
+  mac->iab_dci_2_5_cfg.ai_ss_id = cfg->ai_ss_id;
+  mac->iab_dci_2_5_cfg.ai_coreset_id = cfg->ai_coreset_id;
+  memcpy(mac->iab_dci_2_5_cfg.ai_nrof_candidates, cfg->ai_nrof_candidates, sizeof(mac->iab_dci_2_5_cfg.ai_nrof_candidates));
+  mac->iab_dci_2_5_cfg.period_slots = cfg->period_slots;
+  uint16_t n_slots = cfg->num_slots <= NR_UE_IAB_MAX_TDD_SLOTS ? cfg->num_slots : NR_UE_IAB_MAX_TDD_SLOTS;
+  mac->iab_dci_2_5_cfg.num_slots = n_slots;
+  for (uint16_t i = 0; i < n_slots; i++) {
+    mac->iab_dci_2_5_cfg.slots[i].slot_idx = cfg->slots[i].slot_idx;
+    mac->iab_dci_2_5_cfg.slots[i].dl_type = cfg->slots[i].dl_type;
+    mac->iab_dci_2_5_cfg.slots[i].ul_type = cfg->slots[i].ul_type;
+    mac->iab_dci_2_5_cfg.slots[i].flex_type = cfg->slots[i].flex_type;
+    mac->iab_dci_2_5_cfg.eff_slots[i] = mac->iab_dci_2_5_cfg.slots[i];
+  }
+  uint16_t n_combs = cfg->num_ai_combs <= NR_UE_IAB_MAX_AI_COMBS ? cfg->num_ai_combs : NR_UE_IAB_MAX_AI_COMBS;
+  mac->iab_dci_2_5_cfg.num_ai_combs = n_combs;
+  for (uint16_t c = 0; c < n_combs; c++) {
+    mac->iab_dci_2_5_cfg.ai_combs[c].availability_comb_id = cfg->ai_combs[c].availability_comb_id;
+    uint8_t n_res = cfg->ai_combs[c].num_res_availability <= NR_UE_IAB_MAX_TDD_SLOTS
+                        ? cfg->ai_combs[c].num_res_availability
+                        : NR_UE_IAB_MAX_TDD_SLOTS;
+    mac->iab_dci_2_5_cfg.ai_combs[c].num_res_availability = n_res;
+    if (n_res > 0)
+      memcpy(mac->iab_dci_2_5_cfg.ai_combs[c].res_availability, cfg->ai_combs[c].res_availability, n_res);
+  }
+  mac->iab_dci_2_5_cfg.on_iab_dci_2_5_cb = saved_cb;
+  mac->iab_dci_2_5_cfg.on_iab_dci_2_5_ctx = saved_ud;
+  mac->sc_info.iab_dci_2_5_payload_size = cfg->configured ? cfg->dci_payload_size_iab : 0;
+
+  ret = pthread_mutex_unlock(&mac->if_mutex);
+  AssertFatal(!ret, "mutex failed %d\n", ret);
+  LOG_I(NR_MAC,
+        "[UE %d] IAB-MT: Configured TDD/DCI 2_5 (configured=%d ai_rnti=0x%04x payload=%u pos=%u width=%u ss_id=%d period=%u slots=%u combs=%u)\n",
+        module_id,
+        cfg->configured,
+        cfg->ai_rnti,
+        cfg->dci_payload_size_iab,
+        cfg->position_in_dci_ai,
+        mac->iab_dci_2_5_cfg.ai_field_width_bits,
+        cfg->ai_ss_id,
+        cfg->period_slots,
+        n_slots,
+        n_combs);
+}
+
+void nr_rrc_mac_set_iab_callbacks(
+    module_id_t module_id,
+    void (*timing_delta_cb)(module_id_t ue_id, uint16_t t_delta, void *ctx),
+    void (*provided_gs_cb)(module_id_t ue_id, const nr_mac_iab_guard_symbols_ce_t *gs, void *ctx),
+    void (*dci_2_5_cb)(module_id_t ue_id,
+                       uint8_t ai_idx,
+                       uint16_t period_slots,
+                       uint16_t num_entries,
+                       const void *eff_slots,
+                       void *ctx),
+    void *ctx)
+{
+  NR_UE_MAC_INST_t *mac = get_mac_inst(module_id);
+  if (!mac)
+    return;
+  int ret = pthread_mutex_lock(&mac->if_mutex);
+  AssertFatal(!ret, "mutex failed %d\n", ret);
+  mac->iab_timing_delta_cb = timing_delta_cb;
+  mac->iab_provided_guard_symbols_cb = provided_gs_cb;
+  mac->iab_ce_cb_ctx = ctx;
+  mac->iab_dci_2_5_cfg.on_iab_dci_2_5_cb = dci_2_5_cb;
+  mac->iab_dci_2_5_cfg.on_iab_dci_2_5_ctx = ctx;
+  ret = pthread_mutex_unlock(&mac->if_mutex);
+  AssertFatal(!ret, "mutex failed %d\n", ret);
 }

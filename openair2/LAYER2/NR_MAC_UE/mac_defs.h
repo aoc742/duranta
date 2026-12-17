@@ -70,7 +70,7 @@
 // DCI fields defs
 // ===============
 
-#define NBR_NR_FORMATS                   8     // The number of formats is 8 (0_0, 0_1, 1_0, 1_1, 2_0, 2_1, 2_2, 2_3)
+#define NBR_NR_FORMATS                   9     // The number of formats is 9 (1_0, 1_1, 2_0, 2_1, 2_2, 2_3, 0_0, 0_1, 2_5)
 #define NBR_NR_DCI_FIELDS               56    // The number of different dci fields defined in TS 38.212 subclause 7.3.1
 
 #define IDENTIFIER_DCI_FORMATS           0
@@ -880,7 +880,7 @@ typedef struct NR_UE_MAC_INST_s {
   NR_CSIRS_meas_t csirs_measurements;
   ssb_ro_preambles_t ssb_ro_preambles;
 
-  dci_pdu_rel15_t def_dci_pdu_rel15[NR_MAX_SLOTS_PER_FRAME][8];
+  dci_pdu_rel15_t def_dci_pdu_rel15[NR_MAX_SLOTS_PER_FRAME][NBR_NR_FORMATS];
 
   // Defined for abstracted mode
   NR_UE_DL_HARQ_STATUS_t dl_harq_info[NR_MAX_HARQ_PROCESSES][2]; // history and feedback for each transport block
@@ -953,6 +953,43 @@ typedef struct NR_UE_MAC_INST_s {
   void (*iab_timing_delta_cb)(module_id_t ue_id, uint16_t t_delta, void *ctx);
   void (*iab_provided_guard_symbols_cb)(module_id_t ue_id, const nr_mac_iab_guard_symbols_ce_t *gs, void *ctx);
   void *iab_ce_cb_ctx;
+
+  /* IAB-MT DCI Format 2_5 (AI-RNTI) & H/S/NA TDD state (TS 38.212 §7.3.1.3.6, TS 38.213 §14) */
+#define NR_UE_IAB_MAX_AI_COMBS 64
+#define NR_UE_IAB_MAX_TDD_SLOTS 160
+  struct {
+    bool configured;
+    uint16_t ai_rnti;
+    uint16_t dci_payload_size_iab;
+    uint8_t ai_field_width_bits;
+    uint8_t position_in_dci_ai;
+    int32_t ai_ss_id;
+    int32_t ai_coreset_id;
+    uint8_t ai_nrof_candidates[5];
+    uint16_t period_slots;
+    uint16_t num_slots;
+    struct {
+      uint16_t slot_idx;
+      uint8_t dl_type;   /* 0=H, 1=S, 2=NA, 3=S_IA */
+      uint8_t ul_type;   /* 0=H, 1=S, 2=NA, 3=S_IA */
+      uint8_t flex_type; /* 0=H, 1=S, 2=NA, 3=S_IA */
+    } slots[NR_UE_IAB_MAX_TDD_SLOTS], eff_slots[NR_UE_IAB_MAX_TDD_SLOTS];
+    uint16_t num_ai_combs;
+    struct {
+      uint16_t availability_comb_id;
+      uint8_t num_res_availability;
+      uint8_t res_availability[NR_UE_IAB_MAX_TDD_SLOTS];
+    } ai_combs[NR_UE_IAB_MAX_AI_COMBS];
+    uint8_t last_ai_idx;
+    bool has_last_ai_idx;
+    void (*on_iab_dci_2_5_cb)(module_id_t ue_id,
+                              uint8_t ai_idx,
+                              uint16_t period_slots,
+                              uint16_t num_entries,
+                              const void *eff_slots,
+                              void *ctx);
+    void *on_iab_dci_2_5_ctx;
+  } iab_dci_2_5_cfg;
 } NR_UE_MAC_INST_t;
 
 static inline int GET_NTN_UE_K_OFFSET(const fapi_nr_ntn_config_t *ntn_ta, int scs)

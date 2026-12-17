@@ -344,6 +344,7 @@ typedef struct {
   dci_field_t antenna_ports; //variable
   dci_field_t dmrs_sequence_initialization;
   dci_field_t reserved; //1_0/C-RNTI:10 bits, 1_0/P-RNTI: 6 bits, 1_0/SI-&RA-RNTI: 16 bits
+  uint8_t iab_ai_idx;
 
 } dci_pdu_rel15_t;
 
@@ -436,6 +437,7 @@ typedef enum {
   NR_DL_DCI_FORMAT_2_3,
   NR_UL_DCI_FORMAT_0_0,
   NR_UL_DCI_FORMAT_0_1,
+  NR_DL_DCI_FORMAT_2_5,
   NR_DCI_NONE
 } nr_dci_format_t;
 
@@ -605,6 +607,7 @@ typedef struct {
   NR_DownlinkHARQ_FeedbackDisabled_r17_t *downlinkHARQ_FeedbackDisabled_r17;
   long *nrofHARQ_ProcessesForPDSCH_v1700;
   long *nrofHARQ_ProcessesForPUSCH_r17;
+  uint16_t iab_dci_2_5_payload_size;
 } NR_UE_ServingCell_Info_t;
 
 typedef enum {

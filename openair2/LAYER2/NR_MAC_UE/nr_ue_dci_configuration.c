@@ -15,6 +15,41 @@
 #include "RRC/NR_UE/rrc_proto.h"
 #include <stdio.h>
 
+static void fill_dci_search_candidates_counts(const uint8_t counts[5], fapi_nr_dl_config_dci_dl_pdu_rel15_t *rel15, const uint32_t Y)
+{
+  static const int agg_levels[5] = {1, 2, 4, 8, 16};
+  int N_cce_sym = 0;
+  for (int f = 0; f < 6; f++) {
+    for (int t = 0; t < 8; t++) {
+      N_cce_sym += ((rel15->coreset.frequency_domain_resource[f] >> t) & 1);
+    }
+  }
+  int N_cces = N_cce_sym * rel15->coreset.duration;
+  int i = 0;
+  for (int idx = 4; idx >= 0; idx--) {
+    int aggregation = agg_levels[idx];
+    int max_number_of_candidates = counts[idx];
+    if (max_number_of_candidates <= 0 || N_cces < aggregation)
+      continue;
+    for (int j = 0; j < max_number_of_candidates && i < (int)sizeofArray(rel15->CCE); j++) {
+      int first_cce = aggregation * ((Y + ((j * N_cces) / (aggregation * max_number_of_candidates))) % (N_cces / aggregation));
+      bool duplicated = false;
+      for (int k = 0; k < i; k++) {
+        if (rel15->CCE[k] == first_cce && rel15->L[k] == aggregation) {
+          duplicated = true;
+          break;
+        }
+      }
+      if (!duplicated) {
+        rel15->CCE[i] = first_cce;
+        rel15->L[i] = aggregation;
+        i++;
+      }
+    }
+  }
+  rel15->number_of_candidates = i;
+}
+
 static void fill_dci_search_candidates(const NR_SearchSpace_t *ss, fapi_nr_dl_config_dci_dl_pdu_rel15_t *rel15, const uint32_t Y)
 {
   LOG_T(NR_MAC_DCI, "Filling search candidates for DCI\n");
@@ -84,8 +119,14 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
                            const int slot,
                            const NR_SearchSpace_t *ss)
 {
+  if (!mac || !dl_config || !ss)
+    return;
   if (!mac->mib) {
     LOG_E(MAC, "Incoherent call to dci configuration while mib decode not yet available\n");
+    return;
+  }
+  if (dl_config->number_pdus >= sizeofArray(dl_config->dl_config_list)) {
+    LOG_W(NR_MAC, "[UE %d] dl_config_list full (%d), skipping DCI config\n", mac->ue_id, dl_config->number_pdus);
     return;
   }
   const NR_UE_DL_BWP_t *current_DL_BWP = mac->current_DL_BWP;
@@ -95,10 +136,20 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
 
   fapi_nr_dl_config_dci_dl_pdu_rel15_t *rel15 = &dl_config->dl_config_list[dl_config->number_pdus].dci_config_pdu.dci_config_rel15;
 
-  const int coreset_id = *ss->controlResourceSetId;
+  const int coreset_id = ss->controlResourceSetId
+                             ? (int)*ss->controlResourceSetId
+                             : ((rnti_type == TYPE_AI_RNTI_ && mac->iab_dci_2_5_cfg.ai_coreset_id >= 0)
+                                    ? mac->iab_dci_2_5_cfg.ai_coreset_id
+                                    : -1);
+  if (coreset_id < 0) {
+    LOG_W(NR_MAC_DCI, "[UE %d] SearchSpace %ld missing controlResourceSetId, skipping DCI config\n", mac->ue_id, ss->searchSpaceId);
+    return;
+  }
   NR_ControlResourceSet_t *coreset;
   if(coreset_id > 0) {
     coreset = ue_get_coreset(pdcch_config, coreset_id);
+    if (!coreset)
+      return;
     rel15->coreset.CoreSetType = NFAPI_NR_CSET_CONFIG_PDCCH_CONFIG;
     if (coreset->ext1 && coreset->ext1->rb_Offset_r16)
       rel15->coreset.rb_offset = *coreset->ext1->rb_Offset_r16;
@@ -110,6 +161,8 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
     }
   } else {
     coreset = mac->coreset0;
+    if (!coreset)
+      return;
     rel15->coreset.CoreSetType = NFAPI_NR_CSET_CONFIG_MIB_SIB1;
     rel15->coreset.rb_offset = 0;
   }
@@ -133,19 +186,29 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
 
   rel15->coreset.precoder_granularity = coreset->precoderGranularity;
 
+  const int ss_type = (rnti_type == TYPE_AI_RNTI_)
+                          ? NR_SearchSpace__searchSpaceType_PR_common
+                          : (ss->searchSpaceType ? ss->searchSpaceType->present : NR_SearchSpace__searchSpaceType_PR_NOTHING);
+  if (rnti_type != TYPE_AI_RNTI_ && ss_type == NR_SearchSpace__searchSpaceType_PR_NOTHING) {
+    LOG_D(NR_MAC_DCI, "[UE %d] Skipping SS %ld with NULL searchSpaceType for rnti_type %d\n", mac->ue_id, ss->searchSpaceId, rnti_type);
+    return;
+  }
+
   // Scrambling RNTI
   rel15->coreset.scrambling_rnti = 0;
   if (coreset->pdcch_DMRS_ScramblingID) {
     rel15->coreset.pdcch_dmrs_scrambling_id = *coreset->pdcch_DMRS_ScramblingID;
-    if (ss->searchSpaceType->present == NR_SearchSpace__searchSpaceType_PR_ue_Specific)
+    if (ss_type == NR_SearchSpace__searchSpaceType_PR_ue_Specific)
       rel15->coreset.scrambling_rnti = mac->crnti;
   } else {
     rel15->coreset.pdcch_dmrs_scrambling_id = mac->physCellId;
   }
 
-  int temp_num_dci_options = (mac->ra.ra_state == nrRA_WAIT_RAR || rnti_type == TYPE_SI_RNTI_) ? 1 : 2;
+  int temp_num_dci_options = (mac->ra.ra_state == nrRA_WAIT_RAR || rnti_type == TYPE_SI_RNTI_ || rnti_type == TYPE_AI_RNTI_) ? 1 : 2;
   int dci_format[2] = {0};
-  if (ss->searchSpaceType->present == NR_SearchSpace__searchSpaceType_PR_ue_Specific) {
+  if (rnti_type == TYPE_AI_RNTI_) {
+    dci_format[0] = NR_DL_DCI_FORMAT_2_5;
+  } else if (ss_type == NR_SearchSpace__searchSpaceType_PR_ue_Specific) {
     if (ss->searchSpaceType->choice.ue_Specific->dci_Formats ==
         NR_SearchSpace__searchSpaceType__ue_Specific__dci_Formats_formats0_0_And_1_0) {
       dci_format[0] = NR_DL_DCI_FORMAT_1_0;
@@ -157,8 +220,14 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
     }
   }
   else { // common
-    AssertFatal(ss->searchSpaceType->choice.common->dci_Format0_0_AndFormat1_0,
-                "Only supporting format 10 and 00 for common SS\n");
+    if (!ss->searchSpaceType->choice.common || !ss->searchSpaceType->choice.common->dci_Format0_0_AndFormat1_0) {
+      LOG_D(NR_MAC_DCI,
+            "[UE %d] Skipping common SS %ld for rnti_type %d without dci_Format0_0_AndFormat1_0\n",
+            mac->ue_id,
+            ss->searchSpaceId,
+            rnti_type);
+      return;
+    }
     dci_format[0] = NR_DL_DCI_FORMAT_1_0;
     dci_format[1] = NR_UL_DCI_FORMAT_0_0;
   }
@@ -167,9 +236,11 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
   // loop over DCI options and configure resource allocation
   // need to configure mac->def_dci_pdu_rel15 for all possible format options
   for (int i = 0; i < temp_num_dci_options; i++) {
-    rel15->ss_type_options[i] = ss->searchSpaceType->present;
+    rel15->ss_type_options[i] = ss_type;
     if (dci_format[i] == NR_DL_DCI_FORMAT_1_0 || dci_format[i] == NR_UL_DCI_FORMAT_0_0)
       rel15->dci_format_options[i] = NFAPI_NR_FORMAT_0_0_AND_1_0;
+    else if (dci_format[i] == NR_DL_DCI_FORMAT_2_5)
+      rel15->dci_format_options[i] = NFAPI_NR_FORMAT_2_5;
     else
       rel15->dci_format_options[i] = NFAPI_NR_FORMAT_0_1_AND_1_1;
     uint16_t alt_size = 0;
@@ -185,7 +256,7 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
                                NR_UL_DCI_FORMAT_0_0,
                                rnti_type,
                                coreset,
-                               ss->searchSpaceType->present,
+                               ss_type,
                                mac->type0_PDCCH_CSS_config.num_rbs,
                                0);
       if (dci_format[i] == NR_UL_DCI_FORMAT_0_0)
@@ -197,7 +268,7 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
                                NR_DL_DCI_FORMAT_1_0,
                                rnti_type,
                                coreset,
-                               ss->searchSpaceType->present,
+                               ss_type,
                                mac->type0_PDCCH_CSS_config.num_rbs,
                                0);
     }
@@ -210,7 +281,7 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
                                     dci_format[i],
                                     rnti_type,
                                     coreset,
-                                    ss->searchSpaceType->present,
+                                    ss_type,
                                     mac->type0_PDCCH_CSS_config.num_rbs,
                                     alt_size);
     if (dci_size == 0)
@@ -220,7 +291,8 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
 
   // DCI 0_0 and 1_0 are same size, L1 just needs to look for 1 option
   // L2 decides format based on format indicator in payload
-  if (rel15->dci_format_options[0] == NFAPI_NR_FORMAT_0_0_AND_1_0)
+  // DCI 2_5 (AI-RNTI) also has 1 option
+  if (rel15->dci_format_options[0] == NFAPI_NR_FORMAT_0_0_AND_1_0 || rel15->dci_format_options[0] == NFAPI_NR_FORMAT_2_5)
     rel15->num_dci_options = 1;
   else
     rel15->num_dci_options = 2;
@@ -282,6 +354,11 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
       break;
     case TYPE_SFI_RNTI_:
       break;
+    case TYPE_AI_RNTI_:
+      sps = (current_DL_BWP && current_DL_BWP->cyclicprefix) ? 12 : 14;
+      rel15->rnti = mac->iab_dci_2_5_cfg.ai_rnti;
+      rel15->SubcarrierSpacing = current_DL_BWP ? current_DL_BWP->scs : 1;
+      break;
     case TYPE_INT_RNTI_:
       break;
     case TYPE_TPC_PUSCH_RNTI_:
@@ -296,9 +373,23 @@ static void config_dci_pdu(NR_UE_MAC_INST_t *mac,
 
   rel15->coreset.StartSymbolBitmap = nr_pdcch_monitoring_symbols_mask(monitoringSymbols, sps);
   uint32_t Y = 0;
-  if (ss->searchSpaceType->present == NR_SearchSpace__searchSpaceType_PR_ue_Specific)
+  if (ss_type == NR_SearchSpace__searchSpaceType_PR_ue_Specific)
     Y = get_Y(ss, slot, rel15->rnti);
-  fill_dci_search_candidates(ss, rel15, Y);
+  if (ss->nrofCandidates != NULL) {
+    fill_dci_search_candidates(ss, rel15, Y);
+  } else if (rnti_type == TYPE_AI_RNTI_) {
+    uint8_t fallback_counts[5] = {0, 0, 1, 0, 0};
+    bool any_cnt = false;
+    for (int idx = 0; idx < 5; idx++) {
+      if (mac->iab_dci_2_5_cfg.ai_nrof_candidates[idx] > 0) {
+        any_cnt = true;
+        break;
+      }
+    }
+    fill_dci_search_candidates_counts(any_cnt ? mac->iab_dci_2_5_cfg.ai_nrof_candidates : fallback_counts, rel15, Y);
+  } else {
+    rel15->number_of_candidates = 0;
+  }
   // not scheduling DCI reception if there are no candidates
   if (rel15->number_of_candidates == 0) {
     LOG_E(NR_MAC, "No candidates in this DCI, not scheduling it");
@@ -616,6 +707,13 @@ void ue_dci_configuration(NR_UE_MAC_INST_t *mac, fapi_nr_dl_config_request_t *dl
     bool configured_fallback_dci = false;
     for (int i = 0; i < pdcch_config->list_SS.count; i++) {
       NR_SearchSpace_t *ss = pdcch_config->list_SS.array[i];
+      if (!ss || !ss->searchSpaceType) {
+        continue;
+      }
+      if (ss->searchSpaceType->present == NR_SearchSpace__searchSpaceType_PR_common
+          && (!ss->searchSpaceType->choice.common || !ss->searchSpaceType->choice.common->dci_Format0_0_AndFormat1_0)) {
+        continue;
+      }
       if (is_ss_monitor_occasion(frame, slot, slots_per_frame, ss)) {
         config_dci_pdu(mac, dl_config, TYPE_C_RNTI_, slot, ss);
         configured_fallback_dci |= (ss->searchSpaceType->present == NR_SearchSpace__searchSpaceType_PR_common);
@@ -636,6 +734,43 @@ void ue_dci_configuration(NR_UE_MAC_INST_t *mac, fapi_nr_dl_config_request_t *dl
         css = mac->search_space_zero;
       AssertFatal(css, "Atleast one CSS should be present in connected state\n");
       config_dci_pdu(mac, dl_config, TYPE_C_RNTI_, slot, css);
+    }
+    if (mac->iab_dci_2_5_cfg.configured && mac->iab_dci_2_5_cfg.ai_rnti != 0) {
+      const NR_SearchSpace_t *ai_ss = NULL;
+      if (mac->iab_dci_2_5_cfg.ai_ss_id >= 0) {
+        for (int i = 0; i < pdcch_config->list_SS.count; i++) {
+          if (pdcch_config->list_SS.array[i] && pdcch_config->list_SS.array[i]->searchSpaceId == mac->iab_dci_2_5_cfg.ai_ss_id) {
+            ai_ss = pdcch_config->list_SS.array[i];
+            break;
+          }
+        }
+        if (!ai_ss) {
+          if (mac->iab_dci_2_5_cfg.ai_ss_id == 0) {
+            ai_ss = mac->search_space_zero;
+          } else {
+            for (int i = 0; i < pdcch_config->list_common_SS.count; i++) {
+              if (pdcch_config->list_common_SS.array[i]
+                  && pdcch_config->list_common_SS.array[i]->searchSpaceId == mac->iab_dci_2_5_cfg.ai_ss_id) {
+                ai_ss = pdcch_config->list_common_SS.array[i];
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (!ai_ss && pdcch_config->ra_SS_id > -1) {
+        for (int i = 0; i < pdcch_config->list_common_SS.count; i++) {
+          if (pdcch_config->list_common_SS.array[i]
+              && pdcch_config->list_common_SS.array[i]->searchSpaceId == pdcch_config->ra_SS_id) {
+            ai_ss = pdcch_config->list_common_SS.array[i];
+            break;
+          }
+        }
+      }
+      if (!ai_ss)
+        ai_ss = mac->search_space_zero;
+      if (ai_ss && is_ss_monitor_occasion(frame, slot, slots_per_frame, ai_ss))
+        config_dci_pdu(mac, dl_config, TYPE_AI_RNTI_, slot, ai_ss);
     }
   } else if (mac->state == UE_IDLE) {
     /* UE_IDLE (RRC-triggered camped idle) monitors pagingSearchSpace per TS 38.213 §10.1 and TS 38.304 §7.1. */

@@ -1616,7 +1616,46 @@ static void nr_trigger_ra_sr_fallback(NR_UE_MAC_INST_t *mac, const nr_lcordered_
   schedule_RA_after_SR_failure(mac);
 }
 
-static void nr_update_sr(NR_UE_MAC_INST_t *mac, bool BSRsent)
+static bool has_pending_ulsch_newtx_grant(NR_UE_MAC_INST_t *mac, frame_t frame_tx, slot_t slot_tx)
+{
+  if (!mac || !mac->ul_config_request)
+    return false;
+  const int n_slots = mac->frame_structure.numb_slots_frame;
+  if (n_slots <= 0)
+    return false;
+
+  const uint32_t total_slots = (uint32_t)MAX_FRAME_NUMBER * (uint32_t)n_slots;
+  const uint32_t cur_abs = ((uint32_t)(frame_tx % MAX_FRAME_NUMBER)) * (uint32_t)n_slots + (uint32_t)slot_tx;
+  const uint32_t max_horizon = ((uint32_t)n_slots * 64u < total_slots / 2u) ? (uint32_t)n_slots * 64u : total_slots / 2u;
+
+  for (int s = 0; s < n_slots; s++) {
+    fapi_nr_ul_config_request_t *ul_config = mac->ul_config_request + s;
+    verifyMutex(pthread_mutex_lock(&ul_config->mutex_ul_config));
+    bool found = false;
+    if (ul_config->number_pdus > 0 && ul_config->slot == s) {
+      const uint32_t cfg_abs = ((uint32_t)(ul_config->frame % MAX_FRAME_NUMBER)) * (uint32_t)n_slots + (uint32_t)ul_config->slot;
+      const uint32_t delta = (cfg_abs + total_slots - cur_abs) % total_slots;
+      if (delta > 0 && delta <= max_horizon) {
+        const int n_pdus = ul_config->number_pdus <= FAPI_NR_UL_CONFIG_LIST_NUM ? ul_config->number_pdus : FAPI_NR_UL_CONFIG_LIST_NUM;
+        for (int i = 0; i < n_pdus; i++) {
+          const fapi_nr_ul_config_request_pdu_t *pdu = &ul_config->ul_config_list[i];
+          if (pdu->pdu_type == FAPI_NR_END)
+            break;
+          if (pdu->pdu_type == FAPI_NR_UL_CONFIG_TYPE_PUSCH && pdu->pusch_config_pdu.pusch_data.new_data_indicator) {
+            found = true;
+            break;
+          }
+        }
+      }
+    }
+    verifyMutex(pthread_mutex_unlock(&ul_config->mutex_ul_config));
+    if (found)
+      return true;
+  }
+  return false;
+}
+
+static void nr_update_sr(NR_UE_MAC_INST_t *mac, bool BSRsent, frame_t frame_tx, slot_t slot_tx)
 {
   NR_UE_SCHEDULING_INFO *sched_info = &mac->scheduling_info;
 
@@ -1640,6 +1679,10 @@ static void nr_update_sr(NR_UE_MAC_INST_t *mac, bool BSRsent)
   if (lc_info == NULL) { // all queues are empty
     // nothing left to report: a pending regular BSR is cancelled together with the SRs
     sched_info->BSR_reporting_active &= ~NR_BSR_TRIGGER_REGULAR;
+    if (sched_info->preemptive_bsr_pending && !BSRsent) {
+      nr_ue_trigger_preemptive_bsr_sr(mac);
+      return;
+    }
     mac->sr_fallback_ra_triggered = false;
     for (int i = 0; i < NR_MAX_SR_ID; i++) {
       nr_sr_info_t *sr = &sched_info->sr_info[i];
@@ -1663,6 +1706,11 @@ static void nr_update_sr(NR_UE_MAC_INST_t *mac, bool BSRsent)
 
   // an SR is only triggered while a Regular BSR is pending (TS 38.321 5.4.4)
   if (!(sched_info->BSR_reporting_active & NR_BSR_TRIGGER_REGULAR))
+    return;
+
+  // TS 38.321 §5.4.4: SR/RA-SR fallback is only triggered when the MAC entity has no UL-SCH
+  // resources available for a new transmission (avoid wiping future scheduled grants on earlier UL slots).
+  if (has_pending_ulsch_newtx_grant(mac, frame_tx, slot_tx))
     return;
 
   // if there is no UL-SCH resource available for a new transmission (ie we are at this point)
@@ -2298,6 +2346,43 @@ void nr_ue_trigger_preemptive_bsr(NR_UE_MAC_INST_t *mac, const uint32_t *lcg_byt
   }
 }
 
+void nr_ue_trigger_preemptive_bsr_sr(NR_UE_MAC_INST_t *mac)
+{
+  if (!mac)
+    return;
+  NR_UE_SCHEDULING_INFO *sched_info = &mac->scheduling_info;
+  NR_UE_UL_BWP_t *current_UL_BWP = mac->current_UL_BWP;
+  NR_PUCCH_Config_t *pucch_Config = current_UL_BWP ? current_UL_BWP->pucch_Config : NULL;
+
+  for (int idx = 0; idx < mac->lc_ordered_list.count; idx++) {
+    const nr_lcordered_info_t *lc_info = mac->lc_ordered_list.array[idx];
+    if (!lc_info || !nr_mac_is_bh_elcid(lc_info->lcid))
+      continue;
+    int sr_id = lc_info->sr_id;
+    if (sr_id >= 0 && sr_id < NR_MAX_SR_ID) {
+      nr_sr_info_t *sr = &sched_info->sr_info[sr_id];
+      if (sr->active_SR_ID && (!pucch_Config || check_pucchres_for_pending_SR(pucch_Config, sr_id))) {
+        if (!sr->pending) {
+          sr->pending = true;
+          sr->counter = 0;
+        }
+        return;
+      }
+    }
+  }
+
+  for (int i = 0; i < NR_MAX_SR_ID; i++) {
+    nr_sr_info_t *sr = &sched_info->sr_info[i];
+    if (sr->active_SR_ID && (!pucch_Config || check_pucchres_for_pending_SR(pucch_Config, i))) {
+      if (!sr->pending) {
+        sr->pending = true;
+        sr->counter = 0;
+      }
+      return;
+    }
+  }
+}
+
 int nr_ue_trigger_desired_guard_symbols(NR_UE_MAC_INST_t *mac, uint8_t serving_cell_id, uint8_t scs, const uint8_t nmb_gs[8])
 {
   if (!mac || !nmb_gs || serving_cell_id > 31u || scs > 3u)
@@ -2440,6 +2525,19 @@ void nr_ue_get_sdu_mac_ce_pre_ext(NR_UE_MAC_INST_t *mac,
                && (num_lcg_id_with_data > 0 || (mac->scheduling_info.BSR_reporting_active & NR_BSR_TRIGGER_PERIODIC)))
         bsr_len = size_for_short;
     }
+  }
+  if (mac->scheduling_info.preemptive_bsr_pending) {
+    uint8_t dummy_pbsr[40];
+    int pbsr_need = nr_ue_pack_preemptive_bsr_subpdu(
+        dummy_pbsr,
+        sizeof(dummy_pbsr),
+        mac->scheduling_info.iab_ext_lcg_enabled,
+        mac->scheduling_info.iab_ext_lcg_enabled ? mac->scheduling_info.preemptive_ext_lcg_bitmap
+                                                 : &mac->scheduling_info.preemptive_lcg_bitmap,
+        mac->scheduling_info.iab_ext_lcg_enabled ? mac->scheduling_info.preemptive_ext_bs_levels
+                                                 : mac->scheduling_info.preemptive_bs_levels);
+    if (pbsr_need > 0 && buflen >= (uint32_t)(bsr_len + pbsr_need))
+      bsr_len += pbsr_need;
   }
   if (mac->scheduling_info.desired_guard_symbols_pending && buflen >= (uint32_t)(bsr_len + 6)) {
     mac_ce_p->has_desired_guard_symbols = true;
@@ -2690,6 +2788,9 @@ void nr_ue_get_sdu_mac_ce_post(NR_UE_MAC_INST_t *mac,
     if (pbsr_sz > 0) {
       mac_ce_p->cur_ptr += pbsr_sz;
       sched_info->preemptive_bsr_pending = false;
+      if (BSRsent)
+        *BSRsent = true;
+      LOG_I(NR_MAC, "[UE %d] Sent Pre-emptive BSR MAC CE (size=%d)\n", mac->ue_id, pbsr_sz);
     }
   }
 
@@ -2702,6 +2803,12 @@ void nr_ue_get_sdu_mac_ce_post(NR_UE_MAC_INST_t *mac,
     if (gs_sz > 0) {
       mac_ce_p->cur_ptr += gs_sz;
       sched_info->desired_guard_symbols_pending = false;
+      LOG_I(NR_MAC,
+            "[UE %d] Sent Desired Guard Symbols MAC CE (cell=%u scs=%u size=%d)\n",
+            mac->ue_id,
+            mac_ce_p->desired_guard_symbols.serving_cell_id,
+            mac_ce_p->desired_guard_symbols.scs,
+            gs_sz);
     }
   }
 }
@@ -3288,7 +3395,7 @@ void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
   }
 
   if(mac->state == UE_CONNECTED)
-    nr_update_sr(mac, BSRsent);
+    nr_update_sr(mac, BSRsent, frame_tx, slot_tx);
   // Triggered BSRs stay pending until a BSR is included in a transmitted MAC PDU (TS 38.321 5.4.5)
   if (BSRsent) {
     mac->scheduling_info.BSR_reporting_active = NR_BSR_TRIGGER_NONE;

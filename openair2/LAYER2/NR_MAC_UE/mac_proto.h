@@ -207,7 +207,54 @@ uint32_t *nr_mac_get_lc_bytes_tot_ptr(uint32_t *lcids_bytes_tot,
                                       const NR_UE_MAC_INST_t *mac,
                                       logical_chan_id_t lcid);
 void nr_ue_trigger_preemptive_bsr(NR_UE_MAC_INST_t *mac, const uint32_t *lcg_bytes, size_t num_lcgs);
+void nr_ue_trigger_preemptive_bsr_sr(NR_UE_MAC_INST_t *mac);
 int nr_ue_trigger_desired_guard_symbols(NR_UE_MAC_INST_t *mac, uint8_t serving_cell_id, uint8_t scs, const uint8_t nmb_gs[8]);
+typedef enum {
+  NR_UE_IAB_RES_HARD = 0,
+  NR_UE_IAB_RES_SOFT = 1,
+  NR_UE_IAB_RES_NA   = 2,
+  NR_UE_IAB_RES_S_IA = 3
+} nr_ue_iab_res_type_t;
+typedef struct {
+  uint16_t slot_idx;
+  uint8_t dl_type;
+  uint8_t ul_type;
+  uint8_t flex_type;
+} nr_ue_iab_tdd_slot_cfg_t;
+typedef struct {
+  uint16_t availability_comb_id;
+  uint8_t num_res_availability;
+  uint8_t res_availability[NR_UE_IAB_MAX_TDD_SLOTS];
+} nr_ue_iab_ai_comb_entry_t;
+typedef struct {
+  bool configured;
+  uint16_t ai_rnti;
+  uint16_t dci_payload_size_iab;
+  uint8_t ai_field_width_bits;
+  uint8_t position_in_dci_ai;
+  int32_t ai_ss_id;
+  int32_t ai_coreset_id;
+  uint8_t ai_nrof_candidates[5];
+  uint16_t period_slots;
+  uint16_t num_slots;
+  nr_ue_iab_tdd_slot_cfg_t slots[NR_UE_IAB_MAX_TDD_SLOTS];
+  uint16_t num_ai_combs;
+  nr_ue_iab_ai_comb_entry_t ai_combs[NR_UE_IAB_MAX_AI_COMBS];
+} nr_ue_iab_tdd_cfg_req_t;
+void nr_rrc_mac_config_req_iab_tdd(module_id_t module_id, const nr_ue_iab_tdd_cfg_req_t *cfg);
+void nr_rrc_mac_set_iab_callbacks(
+    module_id_t module_id,
+    void (*timing_delta_cb)(module_id_t ue_id, uint16_t t_delta, void *ctx),
+    void (*provided_gs_cb)(module_id_t ue_id, const nr_mac_iab_guard_symbols_ce_t *gs, void *ctx),
+    void (*dci_2_5_cb)(module_id_t ue_id,
+                       uint8_t ai_idx,
+                       uint16_t period_slots,
+                       uint16_t num_entries,
+                       const void *eff_slots,
+                       void *ctx),
+    void *ctx);
+bool nr_extract_dci_2_5(const NR_UE_MAC_INST_t *mac, const uint8_t *dci_pdu, uint8_t dci_size, uint8_t *out_ai_idx);
+int nr_ue_process_dci_2_5(NR_UE_MAC_INST_t *mac, frame_t frame, int slot, uint8_t ai_idx);
 int nr_ue_pack_preemptive_bsr_subpdu(uint8_t *out,
                                      size_t out_cap,
                                      bool is_ext_256,

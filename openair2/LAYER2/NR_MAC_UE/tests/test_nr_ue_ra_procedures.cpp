@@ -1112,6 +1112,71 @@ TEST(nr_ue_mac_iab_bh, sr_id_zero_uses_pucch_sr_and_minus_one_triggers_ra_fallba
     EXPECT_EQ(g.mac.state, UE_PERFORMING_RA);
     g.ul_bwp.rach_ConfigCommon = nullptr;
   }
+
+  // Part 6 (Phase 6/7 IAB-MT-2 reestablishment fix): When nr_ra_succeeded() runs upon C-RNTI UL grant
+  // (e.g., [270.5] scheduling PUSCH at [270.9]) and an earlier UL slot [270.7] runs before [270.9],
+  // nr_update_sr() must NOT trigger RA-SR fallback or call clear_ul_config_request() while the
+  // pending new-tx UL-SCH grant is scheduled in mac->ul_config_request.
+  {
+    TestMacGuard g;
+    softmodem_params.phy_test = 0;
+    g.mac.crnti = 0x4604;
+    NR_RACH_ConfigCommon_t rach_cfg_common = {};
+    g.ul_bwp.rach_ConfigCommon = &rach_cfg_common;
+    ASSERT_EQ(nr_mac_register_bh_lc(&g.mac, 320, 1, 0, 1, UINT_MAX, UINT_MAX, -1), 0);
+
+    // Trigger initial RA-SR fallback and advance to Msg3 contention-resolution state
+    g_mock_rlc.set_tx_buf(320, 200u, 0x6E);
+    nr_uplink_indication_t ul_ind = {};
+    ul_ind.frame = 270;
+    ul_ind.slot = 0;
+    nr_ue_ul_scheduler(&g.mac, &ul_ind);
+    ASSERT_EQ(g.mac.state, UE_PERFORMING_RA);
+    ASSERT_TRUE(g.mac.sr_fallback_ra_triggered);
+    ASSERT_TRUE(g.mac.msg3_C_RNTI);
+    g.mac.ra.ra_state = nrRA_WAIT_CONTENTION_RESOLUTION;
+
+    // C-RNTI PDCCH UL grant at 270.5 resolves RA and schedules future PUSCH at 270.9
+    g.push_ul_grant(270, 9, 400u);
+    nr_ra_succeeded(&g.mac, 270, 5);
+    ASSERT_EQ(g.mac.state, UE_CONNECTED);
+    ASSERT_FALSE(g.mac.sr_fallback_ra_triggered);
+
+    // Intermediate UL slot 270.7 runs before 270.9: must preserve 270.9 grant and stay UE_CONNECTED
+    ul_ind.frame = 270;
+    ul_ind.slot = 7;
+    nr_ue_ul_scheduler(&g.mac, &ul_ind);
+    EXPECT_EQ(g.mac.state, UE_CONNECTED);
+    EXPECT_FALSE(g.mac.sr_fallback_ra_triggered);
+    EXPECT_EQ(g.mac.ul_config_request[9].number_pdus, 1);
+
+    // Target UL slot 270.9 transmits the buffered data cleanly
+    ul_ind.frame = 270;
+    ul_ind.slot = 9;
+    g_captured_ul_pdu.clear();
+    nr_ue_ul_scheduler(&g.mac, &ul_ind);
+    EXPECT_EQ(g_captured_ul_pdu.size(), 400u);
+    EXPECT_EQ(g.mac.scheduling_info.BSR_reporting_active, NR_BSR_TRIGGER_NONE);
+    EXPECT_EQ(g.mac.state, UE_CONNECTED);
+    EXPECT_FALSE(g.mac.sr_fallback_ra_triggered);
+
+    // Conversely, a future HARQ retransmission grant (new_data_indicator == 0) is NOT a new-tx resource
+    g.mac.ul_config_request[9].number_pdus = 0;
+    g_mock_rlc.set_tx_buf(320, 128u, 0x7F);
+    fapi_nr_ul_config_request_pdu_t *retx_pdu = lockGet_ul_config(&g.mac, 271, 9, FAPI_NR_UL_CONFIG_TYPE_PUSCH);
+    ASSERT_NE(retx_pdu, nullptr);
+    retx_pdu->pusch_config_pdu.pusch_data.tb_size = 400u;
+    retx_pdu->pusch_config_pdu.pusch_data.new_data_indicator = 0;
+    release_ul_config(retx_pdu, false);
+
+    ul_ind.frame = 271;
+    ul_ind.slot = 7;
+    nr_ue_ul_scheduler(&g.mac, &ul_ind);
+    EXPECT_TRUE(g.mac.sr_fallback_ra_triggered);
+    EXPECT_EQ(g.mac.state, UE_PERFORMING_RA);
+
+    g.ul_bwp.rach_ConfigCommon = nullptr;
+  }
 }
 
 int main(int argc, char **argv)

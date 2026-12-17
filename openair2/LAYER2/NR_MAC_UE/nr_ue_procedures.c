@@ -139,6 +139,8 @@ int get_rnti_type(const NR_UE_MAC_INST_t *mac, const uint16_t rnti)
     rnti_type = TYPE_P_RNTI_;
   } else if (rnti == 0xFFFF) {
     rnti_type = TYPE_SI_RNTI_;
+  } else if (mac->iab_dci_2_5_cfg.configured && mac->iab_dci_2_5_cfg.ai_rnti != 0 && rnti == mac->iab_dci_2_5_cfg.ai_rnti) {
+    rnti_type = TYPE_AI_RNTI_;
   } else {
     AssertFatal(1 == 0, "Not identified/handled rnti %d \n", rnti);
   }
@@ -1666,7 +1668,7 @@ static int8_t nr_ue_process_dci(NR_UE_MAC_INST_t *mac,
                                 fapi_nr_dci_indication_pdu_t *dci_ind,
                                 const nr_dci_format_t format)
 {
-  const char *dci_formats[] = {"1_0", "1_1", "2_0", "2_1", "2_2", "2_3", "0_0", "0_1"};
+  const char *dci_formats[] = {"1_0", "1_1", "2_0", "2_1", "2_2", "2_3", "0_0", "0_1", "2_5"};
   LOG_D(MAC, "Processing received DCI format %s\n", dci_formats[format]);
 
   switch (format) {
@@ -1684,6 +1686,10 @@ static int8_t nr_ue_process_dci(NR_UE_MAC_INST_t *mac,
 
     case NR_DL_DCI_FORMAT_1_1:
       return nr_ue_process_dci_dl_11(mac, frame, slot, dci, dci_ind);
+      break;
+
+    case NR_DL_DCI_FORMAT_2_5:
+      return nr_ue_process_dci_2_5(mac, frame, slot, dci->iab_ai_idx);
       break;
 
     case NR_DL_DCI_FORMAT_2_0:
@@ -3975,6 +3981,99 @@ static nr_dci_format_t nr_extract_dci_00_10(NR_UE_MAC_INST_t *mac,
   return format;
 }
 
+static inline int readBits(const uint8_t *dci, int *start, int length);
+
+bool nr_extract_dci_2_5(const NR_UE_MAC_INST_t *mac, const uint8_t *dci_pdu, uint8_t dci_size, uint8_t *out_ai_idx)
+{
+  if (!mac || !dci_pdu || !out_ai_idx || !mac->iab_dci_2_5_cfg.configured)
+    return false;
+  uint8_t width = mac->iab_dci_2_5_cfg.ai_field_width_bits ? mac->iab_dci_2_5_cfg.ai_field_width_bits : 4;
+  if (width > 8 || dci_size == 0 || dci_size > 64)
+    return false;
+  if ((uint16_t)mac->iab_dci_2_5_cfg.position_in_dci_ai + width > dci_size)
+    return false;
+  uint8_t aligned_pdu[sizeof(uint64_t)] = {0};
+  const size_t nbytes = (size_t)((dci_size + 7u) / 8u);
+  memcpy(aligned_pdu, dci_pdu, nbytes <= sizeof(aligned_pdu) ? nbytes : sizeof(aligned_pdu));
+  int pos = (int)dci_size - (int)mac->iab_dci_2_5_cfg.position_in_dci_ai;
+  uint32_t val = (uint32_t)readBits(aligned_pdu, &pos, width);
+  *out_ai_idx = (uint8_t)(val & ((1u << width) - 1u));
+  return true;
+}
+
+int nr_ue_process_dci_2_5(NR_UE_MAC_INST_t *mac, frame_t frame, int slot, uint8_t ai_idx)
+{
+  if (!mac || !mac->iab_dci_2_5_cfg.configured)
+    return -1;
+  uint16_t n_slots = mac->iab_dci_2_5_cfg.num_slots;
+  if (n_slots > NR_UE_IAB_MAX_TDD_SLOTS)
+    n_slots = NR_UE_IAB_MAX_TDD_SLOTS;
+
+  for (uint16_t s = 0; s < n_slots; s++)
+    mac->iab_dci_2_5_cfg.eff_slots[s] = mac->iab_dci_2_5_cfg.slots[s];
+
+  const int comb_idx = -1;
+  int matched_comb = comb_idx;
+  for (uint16_t c = 0; c < mac->iab_dci_2_5_cfg.num_ai_combs; c++) {
+    if (mac->iab_dci_2_5_cfg.ai_combs[c].availability_comb_id == ai_idx) {
+      matched_comb = (int)c;
+      break;
+    }
+  }
+
+  if (matched_comb >= 0 && mac->iab_dci_2_5_cfg.ai_combs[matched_comb].num_res_availability > 0) {
+    uint8_t n_res = mac->iab_dci_2_5_cfg.ai_combs[matched_comb].num_res_availability;
+    for (uint16_t s = 0; s < n_slots; s++) {
+      uint8_t ind = mac->iab_dci_2_5_cfg.ai_combs[matched_comb].res_availability[s % n_res];
+      if (mac->iab_dci_2_5_cfg.slots[s].dl_type == NR_UE_IAB_RES_SOFT)
+        mac->iab_dci_2_5_cfg.eff_slots[s].dl_type = (ind & 0x01u) ? NR_UE_IAB_RES_S_IA : NR_UE_IAB_RES_NA;
+      if (mac->iab_dci_2_5_cfg.slots[s].ul_type == NR_UE_IAB_RES_SOFT)
+        mac->iab_dci_2_5_cfg.eff_slots[s].ul_type = (ind & 0x02u) ? NR_UE_IAB_RES_S_IA : NR_UE_IAB_RES_NA;
+      if (mac->iab_dci_2_5_cfg.slots[s].flex_type == NR_UE_IAB_RES_SOFT)
+        mac->iab_dci_2_5_cfg.eff_slots[s].flex_type = (ind & 0x04u) ? NR_UE_IAB_RES_S_IA : NR_UE_IAB_RES_NA;
+    }
+  } else {
+    for (uint16_t s = 0; s < n_slots; s++) {
+      uint8_t dl_soft_res = NR_UE_IAB_RES_NA;
+      uint8_t ul_soft_res = NR_UE_IAB_RES_NA;
+      uint8_t flex_soft_res = NR_UE_IAB_RES_NA;
+      if (ai_idx == 1) {
+        dl_soft_res = NR_UE_IAB_RES_S_IA;
+        ul_soft_res = NR_UE_IAB_RES_S_IA;
+        flex_soft_res = NR_UE_IAB_RES_S_IA;
+      } else if (ai_idx == 2) {
+        dl_soft_res = NR_UE_IAB_RES_S_IA;
+      } else if (ai_idx == 3) {
+        ul_soft_res = NR_UE_IAB_RES_S_IA;
+      }
+      if (mac->iab_dci_2_5_cfg.slots[s].dl_type == NR_UE_IAB_RES_SOFT)
+        mac->iab_dci_2_5_cfg.eff_slots[s].dl_type = dl_soft_res;
+      if (mac->iab_dci_2_5_cfg.slots[s].ul_type == NR_UE_IAB_RES_SOFT)
+        mac->iab_dci_2_5_cfg.eff_slots[s].ul_type = ul_soft_res;
+      if (mac->iab_dci_2_5_cfg.slots[s].flex_type == NR_UE_IAB_RES_SOFT)
+        mac->iab_dci_2_5_cfg.eff_slots[s].flex_type = flex_soft_res;
+    }
+  }
+
+  LOG_I(NR_MAC,
+        "[UE %d][%d.%d] IAB-MT: Decoded DCI 2_5 ai_rnti=0x%04x ai_idx=%u\n",
+        mac->ue_id,
+        frame,
+        slot,
+        mac->iab_dci_2_5_cfg.ai_rnti,
+        ai_idx);
+
+  if (mac->iab_dci_2_5_cfg.on_iab_dci_2_5_cb) {
+    mac->iab_dci_2_5_cfg.on_iab_dci_2_5_cb(mac->ue_id,
+                                           ai_idx,
+                                           mac->iab_dci_2_5_cfg.period_slots,
+                                           n_slots,
+                                           mac->iab_dci_2_5_cfg.eff_slots,
+                                           mac->iab_dci_2_5_cfg.on_iab_dci_2_5_ctx);
+  }
+  return 0;
+}
+
 static nr_dci_format_t nr_extract_dci_info(NR_UE_MAC_INST_t *mac,
                                            const nfapi_nr_dci_formats_e dci_format,
                                            const uint8_t dci_size,
@@ -4015,6 +4114,18 @@ static nr_dci_format_t nr_extract_dci_info(NR_UE_MAC_INST_t *mac,
       }
       else {
         LOG_E(NR_MAC_DCI, "RNTI type not supported for formats 01 or 11\n");
+        return NR_DCI_NONE;
+      }
+      break;
+    case NFAPI_NR_FORMAT_2_5:
+      if (rnti_type == TYPE_AI_RNTI_) {
+        uint8_t ai_idx = 0;
+        if (!nr_extract_dci_2_5(mac, dci_pdu, dci_size, &ai_idx))
+          return NR_DCI_NONE;
+        format = NR_DL_DCI_FORMAT_2_5;
+        mac->def_dci_pdu_rel15[slot][format].iab_ai_idx = ai_idx;
+      } else {
+        LOG_E(NR_MAC_DCI, "RNTI type not supported for format 2_5\n");
         return NR_DCI_NONE;
       }
       break;

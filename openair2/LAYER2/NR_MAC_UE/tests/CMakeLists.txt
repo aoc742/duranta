@@ -13,6 +13,12 @@ add_dependencies(tests test_nr_ue_ra_procedures)
 add_test(NAME test_nr_ue_ra_procedures
   COMMAND ./test_nr_ue_ra_procedures)
 
+add_executable(test_nr_ue_dci_2_5 test_nr_ue_dci_2_5.cpp nr_ue_test_params.c)
+target_link_libraries(test_nr_ue_dci_2_5 PRIVATE nr_ue_ra_procedures nr_ue_power_procedures GTest::gtest minimal_lib MAC_UE_NR)
+add_dependencies(tests test_nr_ue_dci_2_5)
+add_test(NAME test_nr_ue_dci_2_5
+  COMMAND ./test_nr_ue_dci_2_5)
+
 add_executable(test_nr_sl_slot_bitmap test_nr_sl_slot_bitmap.c)
 target_link_libraries(test_nr_sl_slot_bitmap PRIVATE nr_sl_slot_bitmap)
 add_dependencies(tests test_nr_sl_slot_bitmap)

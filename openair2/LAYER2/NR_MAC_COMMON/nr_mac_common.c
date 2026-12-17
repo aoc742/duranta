@@ -1442,6 +1442,8 @@ void find_aggregation_candidates(int *aggregation_level, int *nr_of_candidates, 
 {
   AssertFatal(L >= 1 && L <= 16,"L %d not ok\n", L);
   *nr_of_candidates = 0;
+  if (!ss || !ss->nrofCandidates)
+    return;
   switch (L) {
     case 1:
       if (ss->nrofCandidates->aggregationLevel1 != NR_SearchSpace__nrofCandidates__aggregationLevel1_n0) {
@@ -1478,6 +1480,11 @@ void find_aggregation_candidates(int *aggregation_level, int *nr_of_candidates, 
 
 void get_monitoring_period_offset(const NR_SearchSpace_t *ss, int *period, int *offset)
 {
+  if (!ss || !ss->monitoringSlotPeriodicityAndOffset) {
+    *period = 1;
+    *offset = 0;
+    return;
+  }
   switch(ss->monitoringSlotPeriodicityAndOffset->present) {
     case NR_SearchSpace__monitoringSlotPeriodicityAndOffset_PR_sl1:
       *period = 1;
@@ -3003,6 +3010,12 @@ uint16_t nr_dci_size(const NR_UE_DL_BWP_t *DL_BWP,
   NR_PUCCH_Config_t *pucch_Config = UL_BWP ? UL_BWP->pucch_Config : NULL;
   NR_SRS_Config_t *srs_config = UL_BWP ? UL_BWP->srs_Config : NULL;
 
+  if (format == NR_DL_DCI_FORMAT_2_5) {
+    uint16_t sz = (sc_info && sc_info->iab_dci_2_5_payload_size > 0) ? sc_info->iab_dci_2_5_payload_size : alt_size;
+    LOG_D(NR_MAC, "DCI format 2_5 size: %u\n", sz);
+    return sz;
+  }
+
   uint16_t N_RB = cset0_bwp_size;
   if (DL_BWP)
     N_RB = get_rb_bwp_dci(format,
@@ -3343,6 +3356,9 @@ uint16_t nr_dci_size(const NR_UE_DL_BWP_t *DL_BWP,
       break;
 
     case NR_DL_DCI_FORMAT_2_3:
+      break;
+
+    case NR_DL_DCI_FORMAT_2_5:
       break;
 
     default:
@@ -3779,7 +3795,8 @@ uint8_t get_BG(uint32_t A, uint16_t R)
 
 uint32_t get_Y(const NR_SearchSpace_t *ss, int slot, rnti_t rnti) {
 
-  if(ss->searchSpaceType->present == NR_SearchSpace__searchSpaceType_PR_common)
+  if (!ss || !ss->searchSpaceType || ss->searchSpaceType->present == NR_SearchSpace__searchSpaceType_PR_common
+      || !ss->controlResourceSetId)
     return 0;
 
   const int cid = *ss->controlResourceSetId % 3;

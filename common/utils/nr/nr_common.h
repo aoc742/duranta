@@ -45,7 +45,8 @@
   R(TYPE_TPC_PUSCH_RNTI_) /* PUSCH power control */               \
   R(TYPE_TPC_PUCCH_RNTI_) /* PUCCH power control */               \
   R(TYPE_TPC_SRS_RNTI_)                                           \
-  R(TYPE_MCS_C_RNTI_)
+  R(TYPE_MCS_C_RNTI_)                                             \
+  R(TYPE_AI_RNTI_) /* Availability Indicator RNTI (IAB-MT) */
 
 #define R(k) k ,
 typedef enum { RNTI_NAMES } nr_rnti_type_t;
