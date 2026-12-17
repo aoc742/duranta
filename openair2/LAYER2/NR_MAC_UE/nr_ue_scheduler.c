@@ -1529,7 +1529,8 @@ void nr_ue_dl_scheduler(NR_UE_MAC_INST_t *mac, nr_downlink_indication_t *dl_info
   dl_config->slot = rx_slot;
   dl_config->number_pdus = 0;
 
-  if (mac->state == UE_NOT_SYNC || mac->state == UE_NOT_SYNC_RECONF || mac->state == UE_DETACHING)
+  if (mac->state == UE_NOT_SYNC || mac->state == UE_NOT_SYNC_RECONF || mac->state == UE_DETACHING
+      || mac->state == UE_NRDC_IDLE || !nr_mac_is_tdm_slot_active(mac, rx_frame, rx_slot))
     return;
 
   if (mac->state == UE_CONNECTED) {
@@ -3258,6 +3259,43 @@ static bool nr_ue_get_sdu(NR_UE_MAC_INST_t *mac,
   return true; // success if we got at least one sdu
 }
 
+static bool tdm_slot_has_scheduled_pusch(NR_UE_MAC_INST_t *mac, frame_t frame_tx, slot_t slot_tx)
+{
+  if (!mac || !mac->ul_config_request || slot_tx < 0)
+    return false;
+  fapi_nr_ul_config_request_t *ul_config = mac->ul_config_request + slot_tx;
+  verifyMutex(pthread_mutex_lock(&ul_config->mutex_ul_config));
+  bool found = false;
+  if (ul_config->number_pdus > 0 && ul_config->frame == frame_tx && ul_config->slot == slot_tx) {
+    const int n_pdus = ul_config->number_pdus <= FAPI_NR_UL_CONFIG_LIST_NUM ? ul_config->number_pdus : FAPI_NR_UL_CONFIG_LIST_NUM;
+    for (int i = 0; i < n_pdus; i++) {
+      const fapi_nr_ul_config_request_pdu_t *pdu = &ul_config->ul_config_list[i];
+      if (pdu->pdu_type == FAPI_NR_END)
+        break;
+      if (pdu->pdu_type == FAPI_NR_UL_CONFIG_TYPE_PUSCH) {
+        found = true;
+        break;
+      }
+    }
+  }
+  verifyMutex(pthread_mutex_unlock(&ul_config->mutex_ul_config));
+  return found;
+}
+
+static bool tdm_slot_has_scheduled_harq_ack(const NR_UE_MAC_INST_t *mac, frame_t frame_tx, slot_t slot_tx)
+{
+  if (!mac)
+    return false;
+  if (mac->ra.ra_pucch && mac->ra.ra_pucch->sched_frame == frame_tx && mac->ra.ra_pucch->sched_slot == slot_tx)
+    return true;
+  for (int harq_pid = 0; harq_pid < NR_MAX_HARQ_PROCESSES; harq_pid++) {
+    const NR_UE_DL_HARQ_STATUS_t *h = &mac->dl_harq_info[harq_pid][0];
+    if (h->active && h->ul_frame == frame_tx && h->ul_slot == slot_tx)
+      return true;
+  }
+  return false;
+}
+
 void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
 {
   int cc_id = ul_info->cc_id;
@@ -3265,17 +3303,28 @@ void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
   slot_t slot_tx = ul_info->slot;
   RA_config_t *ra = &mac->ra;
 
-  if (mac->state == UE_PERFORMING_RA && ra->ra_state == nrRA_UE_IDLE) {
-    init_RA(mac);
-    // perform the Random Access Resource selection procedure (see clause 5.1.2 and .2a)
-    ra_resource_selection(mac);
+  if (mac->state == UE_NRDC_IDLE)
+    return;
+
+  const bool tdm_active = nr_mac_is_tdm_slot_active(mac, frame_tx, slot_tx);
+  const bool tdm_bypass_pusch = !tdm_active && tdm_slot_has_scheduled_pusch(mac, frame_tx, slot_tx);
+  const bool tdm_bypass_harq = !tdm_active && tdm_slot_has_scheduled_harq_ack(mac, frame_tx, slot_tx);
+  if (!tdm_active && !tdm_bypass_pusch && !tdm_bypass_harq)
+    return;
+
+  if (tdm_active) {
+    if (mac->state == UE_PERFORMING_RA && ra->ra_state == nrRA_UE_IDLE) {
+      init_RA(mac);
+      // perform the Random Access Resource selection procedure (see clause 5.1.2 and .2a)
+      ra_resource_selection(mac);
+    }
+
+    if (mac->state == UE_PERFORMING_RA && ra->ra_state == nrRA_GENERATE_PREAMBLE)
+      nr_ue_prach_scheduler(mac, frame_tx, slot_tx);
   }
 
-  if (mac->state == UE_PERFORMING_RA && ra->ra_state == nrRA_GENERATE_PREAMBLE)
-    nr_ue_prach_scheduler(mac, frame_tx, slot_tx);
-
   bool BSRsent = false;
-  if (mac->state == UE_CONNECTED) {
+  if (tdm_active && mac->state == UE_CONNECTED) {
     nr_ue_periodic_srs_scheduling(mac, frame_tx, slot_tx);
     nr_update_rlc_buffers_status(mac, frame_tx, slot_tx);
   }
@@ -3381,7 +3430,7 @@ void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
     release_ul_config(ulcfg_pdu, false);
   }
 
-  if(mac->state >= UE_PERFORMING_RA && mac->state < UE_DETACHING)
+  if ((tdm_active || tdm_bypass_harq) && mac->state >= UE_PERFORMING_RA && mac->state < UE_DETACHING)
     nr_ue_pucch_scheduler(mac, frame_tx, slot_tx);
 
   if (mac->if_module != NULL && mac->if_module->scheduled_response != NULL) {
@@ -3394,7 +3443,7 @@ void nr_ue_ul_scheduler(NR_UE_MAC_INST_t *mac, nr_uplink_indication_t *ul_info)
     mac->if_module->scheduled_response(&scheduled_response);
   }
 
-  if(mac->state == UE_CONNECTED)
+  if ((tdm_active || BSRsent) && mac->state == UE_CONNECTED)
     nr_update_sr(mac, BSRsent, frame_tx, slot_tx);
   // Triggered BSRs stay pending until a BSR is included in a transmitted MAC PDU (TS 38.321 5.4.5)
   if (BSRsent) {

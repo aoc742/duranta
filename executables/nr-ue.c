@@ -1088,6 +1088,20 @@ void *UE_thread(void *arg)
 
     AssertFatal(!syncRunning, "At this point synchronization can't be running\n");
 
+    if (mac->state == UE_NRDC_IDLE) {
+      if (UE->is_synchronized) {
+        UE->is_synchronized = 0;
+        stream_status = STREAM_STATUS_UNSYNC;
+      }
+      nr_ue_dequeue_rrc_to_mac_msgs(UE);
+      if (handle_sync_req_from_mac(UE, dl_actors, ul_actors) == 0)
+        continue;
+      if (mac->state == UE_NRDC_IDLE) {
+        readFrame(UE, &sync_timestamp, duration_rx_to_tx, compute_sync_size(UE), NULL);
+        continue;
+      }
+    }
+
     if (!UE->is_synchronized)
       nr_ue_dequeue_rrc_to_mac_msgs(UE);
     /* check if MAC has sent sync request */
@@ -1406,6 +1420,29 @@ void *UE_thread(void *arg)
 
 void init_NR_UE(int nb_inst, char *uecap_file, char *reconfig_file, char *rbconfig_file, int rx2tx, int numerology)
 {
+  const bool nrdc = (get_nrUE_params() && get_nrUE_params()->nrdc_enabled);
+  if (nrdc) {
+    NR_UE_RRC_INST_t *rrc = nr_rrc_init_ue(uecap_file, 0, get_nrUE_params()->nb_antennas_tx);
+    for (int instance_id = 0; instance_id < nb_inst; instance_id++) {
+      NR_UE_MAC_INST_t *mac = nr_l2_init_ue(instance_id, numerology, rx2tx);
+      if (instance_id < 2) {
+        nr_rrc_set_mac_queue_cg(0, instance_id, &mac->input_nf);
+      }
+      if (instance_id > 0) {
+        mac->state = UE_NRDC_IDLE;
+      }
+      mac->if_module = nr_ue_if_module_init(instance_id);
+      AssertFatal(mac->if_module, "can not initialize IF module\n");
+      if (instance_id == 0 && !IS_SA_MODE(get_softmodem_params()) && !get_softmodem_params()->sl_mode) {
+        init_nsa_message(rrc, reconfig_file, rbconfig_file);
+        nr_rlc_activate_srb0(mac->crnti, NULL, send_srb0_rrc);
+      }
+      if (instance_id == 0)
+        start_sidelink(instance_id);
+    }
+    return;
+  }
+
   for (int instance_id = 0; instance_id < nb_inst; instance_id++) {
     NR_UE_RRC_INST_t* rrc = nr_rrc_init_ue(uecap_file, instance_id, get_nrUE_params()->nb_antennas_tx);
     NR_UE_MAC_INST_t *mac = nr_l2_init_ue(instance_id, numerology, rx2tx);

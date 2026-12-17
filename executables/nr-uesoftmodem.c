@@ -151,6 +151,9 @@ static void get_options(configmodule_interface_t *cfg)
   uint32_t ipsec_spi_base_cfg = NR_BAP_IPSEC_DEFAULT_SPI_BASE;
   int iab_rt_prio_cfg = 0;
   int iab_cpu_core_cfg = -1;
+  int iab_nrdc_cfg = 0;
+  int iab_nrdc_fast_rlf_ms_cfg = 20;
+  int iab_simult_rx_tx_cfg = 1;
   paramdef_t libcfg_iab_params[] = {
       {"iab_mt", NULL, PARAMFLAG_BOOL, .iptr = &iab_mt_cfg, .defintval = 0, TYPE_INT, 0},
       {"miab_mt", NULL, PARAMFLAG_BOOL, .iptr = &miab_mt_cfg, .defintval = 0, TYPE_INT, 0},
@@ -164,12 +167,25 @@ static void get_options(configmodule_interface_t *cfg)
       {"ipsec_spi_base", NULL, 0, .uptr = &ipsec_spi_base_cfg, .defuintval = NR_BAP_IPSEC_DEFAULT_SPI_BASE, TYPE_UINT, 0},
       {"iab_rt_priority", NULL, 0, .iptr = &iab_rt_prio_cfg, .defintval = 0, TYPE_INT, 0},
       {"iab_cpu_core", NULL, 0, .iptr = &iab_cpu_core_cfg, .defintval = -1, TYPE_INT, 0},
+      {"nrdc_enabled", NULL, PARAMFLAG_BOOL, .iptr = &iab_nrdc_cfg, .defintval = 0, TYPE_INT, 0},
+      {"iab_nrdc_fast_rlf_ms", NULL, 0, .iptr = &iab_nrdc_fast_rlf_ms_cfg, .defintval = 20, TYPE_INT, 0},
+      {"simultaneous_rx_tx_multiple_parents", NULL, 0, .iptr = &iab_simult_rx_tx_cfg, .defintval = 1, TYPE_INT, 0},
   };
   config_get(cfg, libcfg_iab_params, sizeofArray(libcfg_iab_params), NULL);
 
   nrUE_params.iab_mt_mode = (nrUE_params.iab_mt_mode || iab_mt_cfg) ? 1 : 0;
   nrUE_params.miab_mt_mode = (nrUE_params.miab_mt_mode || miab_mt_cfg) ? 1 : 0;
   nrUE_params.iab_allow_nas_pdu_session = (nrUE_params.iab_allow_nas_pdu_session || iab_allow_nas_cfg) ? 1 : 0;
+  nrUE_params.nrdc_enabled = (nrUE_params.nrdc_enabled || iab_nrdc_cfg) ? 1 : 0;
+  if (nrUE_params.nrdc_enabled) {
+    nrUE_params.iab_mt_mode = 1;
+  }
+  if (nrUE_params.iab_nrdc_fast_rlf_ms == 20 && iab_nrdc_fast_rlf_ms_cfg >= 0 && iab_nrdc_fast_rlf_ms_cfg != 20) {
+    nrUE_params.iab_nrdc_fast_rlf_ms = iab_nrdc_fast_rlf_ms_cfg;
+  }
+  if (nrUE_params.iab_simultaneous_rx_tx == 1 && iab_simult_rx_tx_cfg == 0) {
+    nrUE_params.iab_simultaneous_rx_tx = 0;
+  }
   if (nrUE_params.miab_mt_mode) {
     nrUE_params.iab_mt_mode = 1;
   }
@@ -261,7 +277,8 @@ static void trigger_deregistration(int sig)
 {
   // Sidelink has no NAS registration; detaching would release MAC state still used by the PHY workers.
   if (!stop_immediately && IS_SA_MODE(get_softmodem_params()) && !get_softmodem_params()->sl_mode) {
-    for (int ue_inst = 0; ue_inst < NB_UE_INST; ue_inst++) {
+    const int nb_nas_inst = get_nrUE_params()->nrdc_enabled ? 1 : NB_UE_INST;
+    for (int ue_inst = 0; ue_inst < nb_nas_inst; ue_inst++) {
       MessageDef *msg = itti_alloc_new_message(TASK_NAS_NRUE, ue_inst, NAS_DEREGISTRATION_REQ);
       NAS_DEREGISTRATION_REQ(msg).cause = AS_DETACH;
       itti_send_msg_to_task(TASK_NAS_NRUE, ue_inst, msg);
@@ -306,6 +323,11 @@ int main(int argc, char **argv)
   get_common_options(uniqCfg);
   CONFIG_CLEARRTFLAG(CONFIG_NOEXITONHELP);
 
+  if (nrUE_params.nrdc_enabled && NB_UE_INST < 2) {
+    /* Decoupled NR-DC dual-CG mode: 1 RRC/NAS instance + 2 MAC/PHY/RU instances (0=MCG, 1=SCG) */
+    NB_UE_INST = 2;
+  }
+
   softmodem_verify_mode(get_softmodem_params());
 
 #if T_TRACER
@@ -345,9 +367,10 @@ int main(int argc, char **argv)
     exit(-1); // need a softer mode
   }
 
+  const int nb_rrc_nas_inst = nrUE_params.nrdc_enabled ? 1 : NB_UE_INST;
   nr_pdcp_layer_init();
-  nas_init_nrue(NB_UE_INST);
-  for (int inst = 0; inst < NB_UE_INST; inst++) {
+  nas_init_nrue(nb_rrc_nas_inst);
+  for (int inst = 0; inst < nb_rrc_nas_inst; inst++) {
     nas_set_iab_mt_mode(inst,
                         get_nrUE_params()->iab_mt_mode != 0,
                         get_nrUE_params()->miab_mt_mode != 0,
@@ -381,11 +404,15 @@ int main(int argc, char **argv)
     snprintf(ipsec_cfg.cu_up_addr, sizeof(ipsec_cfg.cu_up_addr), "%s", get_nrUE_params()->ipsec_cu_up_addr);
   }
   ipsec_cfg.spi_base = get_nrUE_params()->ipsec_spi_base;
-  for (int inst = 0; inst < NB_UE_INST; inst++) {
+  for (int inst = 0; inst < nb_rrc_nas_inst; inst++) {
     nr_rrc_set_iab_mt_mode(inst,
                            get_nrUE_params()->iab_mt_mode != 0,
                            get_nrUE_params()->miab_mt_mode != 0,
                            get_nrUE_params()->iab_allow_nas_pdu_session != 0);
+    nr_rrc_set_iab_nrdc_config(inst,
+                               get_nrUE_params()->nrdc_enabled != 0,
+                               get_nrUE_params()->iab_nrdc_fast_rlf_ms,
+                               get_nrUE_params()->iab_simultaneous_rx_tx != 0);
     nr_rrc_set_iab_ipsec_config(inst, &ipsec_cfg);
     nr_rrc_set_iab_ipc_uds_path(inst, get_nrUE_params()->iab_ipc_uds_path);
   }
@@ -549,15 +576,19 @@ int main(int argc, char **argv)
     for (int inst = 0; inst < NB_UE_INST; inst++)
       UE_list[inst] = nrPHY_vars_UE_g[inst][0];
     term_NR_UE_fd(UE_list, NB_UE_INST);
-  } else if (nrPHY_vars_UE_g && nrPHY_vars_UE_g[0]) {
-    for (int CC_id = 0; CC_id < MAX_NUM_CCs; CC_id++) {
-      PHY_VARS_NR_UE *phy_vars = nrPHY_vars_UE_g[0][CC_id];
-      if (phy_vars) {
-        int ret = pthread_join(phy_vars->main_thread, NULL);
-        AssertFatal(ret == 0, "pthread_join error %d, errno %d (%s)\n", ret, errno, strerror(errno));
-        if (!IS_SOFTMODEM_NOSTATS) {
-          ret = pthread_join(phy_vars->stat_thread, NULL);
+  } else if (nrPHY_vars_UE_g) {
+    for (int inst = 0; inst < NB_UE_INST; inst++) {
+      if (!nrPHY_vars_UE_g[inst])
+        continue;
+      for (int CC_id = 0; CC_id < MAX_NUM_CCs; CC_id++) {
+        PHY_VARS_NR_UE *phy_vars = nrPHY_vars_UE_g[inst][CC_id];
+        if (phy_vars) {
+          int ret = pthread_join(phy_vars->main_thread, NULL);
           AssertFatal(ret == 0, "pthread_join error %d, errno %d (%s)\n", ret, errno, strerror(errno));
+          if (!IS_SOFTMODEM_NOSTATS) {
+            ret = pthread_join(phy_vars->stat_thread, NULL);
+            AssertFatal(ret == 0, "pthread_join error %d, errno %d (%s)\n", ret, errno, strerror(errno));
+          }
         }
       }
     }
@@ -565,7 +596,7 @@ int main(int argc, char **argv)
 
   nrue_ru_end();
 
-  for (int inst = 0; inst < NB_UE_INST; inst++) {
+  for (int inst = 0; inst < nb_rrc_nas_inst; inst++) {
     nr_rrc_iab_teardown(get_NR_UE_rrc_inst(inst));
   }
 

@@ -29,9 +29,18 @@
 #include <stdint.h>
 
 #include <executables/softmodem-common.h>
+#include <stdatomic.h>
 
 static nr_rlc_ue_manager_t *nr_rlc_ue_manager;
 static nr_rlc_bh_bap_ops_t g_bh_bap_ops;
+static _Atomic(int) g_srb3_rlc_ue_id = -1;
+static _Atomic(int) g_srb3_pdcp_ue_id = -1;
+
+void nr_rlc_set_srb3_pdcp_ue_id(int rlc_ue_id, int pdcp_ue_id)
+{
+  atomic_store(&g_srb3_rlc_ue_id, rlc_ue_id);
+  atomic_store(&g_srb3_pdcp_ue_id, pdcp_ue_id);
+}
 
 /* TODO: handle time a bit more properly */
 static pthread_mutex_t nr_rlc_current_time_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -449,7 +458,7 @@ rlc_op_status_t nr_rlc_data_req(const protocol_ctxt_t *const ctxt_pP,
   rb = NULL;
 
   if (srb_flagP) {
-    if (rb_idP >= 1 && rb_idP <= 2)
+    if (rb_idP >= 1 && rb_idP <= 3)
       rb = ue->srb[rb_idP - 1];
   } else {
     if (rb_idP >= 1 && rb_idP <= MAX_DRBS_PER_UE)
@@ -587,6 +596,13 @@ rb_found:
   /* CU (PDCP, RRC, SDAP) use a different ID than RNTI, so below set the CU UE
    * ID if in gNB, else use RNTI normally */
   ctx.rntiMaybeUEid = ue->ue_id;
+  if (!is_gnb && is_srb && rb_id == 3) {
+    const int srb3_rlc = atomic_load(&g_srb3_rlc_ue_id);
+    const int srb3_pdcp = atomic_load(&g_srb3_pdcp_ue_id);
+    if (srb3_rlc >= 0 && srb3_pdcp >= 0 && ue->ue_id == srb3_rlc) {
+      ctx.rntiMaybeUEid = srb3_pdcp;
+    }
+  }
   if (is_gnb) {
     f1_ue_data_t ue_data = du_get_f1_ue_data(ue->ue_id);
     ctx.rntiMaybeUEid = ue_data.secondary_ue;
@@ -654,7 +670,7 @@ static void successful_delivery(void *_ue, nr_rlc_entity_t *entity, int sdu_id)
 #endif
 
   /* is it SRB? */
-  for (i = 0; i < 2; i++) {
+  for (i = 0; i < 3; i++) {
     if (entity == ue->srb[i]) {
       is_srb = 1;
       rb_id = i+1;
@@ -707,7 +723,7 @@ static void max_retx_reached(void *_ue, nr_rlc_entity_t *entity)
   int rb_id;
 
   /* is it SRB? */
-  for (i = 0; i < 2; i++) {
+  for (i = 0; i < 3; i++) {
     if (entity == ue->srb[i]) {
       is_srb = 1;
       rb_id = i+1;
@@ -1313,7 +1329,7 @@ bool nr_rlc_get_statistics(int ue_id, int srb_flag, int rb_id, nr_rlc_statistics
   nr_rlc_entity_t *rb = NULL;
 
   if (srb_flag) {
-    if (rb_id >= 1 && rb_id <= 2)
+    if (rb_id >= 1 && rb_id <= 3)
       rb = ue->srb[rb_id - 1];
   } else {
     if (rb_id >= 1 && rb_id <= 5)

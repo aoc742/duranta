@@ -754,5 +754,9 @@ void nr_ue_get_sdu_mac_ce_post(NR_UE_MAC_INST_t *mac,
                                uint32_t *ext_LCG_bytes,
                                bool *BSRsent);
 
+void nr_mac_set_iab_tdm_mask(module_id_t module_id, bool enabled, uint16_t period_slots, const uint64_t active_mask[3]);
+bool nr_mac_is_tdm_slot_active(const NR_UE_MAC_INST_t *mac, frame_t frame, slot_t slot);
+void nr_mac_release_all_bh_lcs(NR_UE_MAC_INST_t *mac);
+
 #endif
 /** @}*/

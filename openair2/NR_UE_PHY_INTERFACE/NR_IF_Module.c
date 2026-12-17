@@ -211,9 +211,9 @@ static int8_t handle_dlsch(NR_UE_MAC_INST_t *mac, nr_downlink_indication_t *dl_i
   return 0;
 }
 
-static void handle_rlm(rlm_t rlm_result, int frame, NR_UE_MAC_INST_t *mac)
+static void handle_rlm(rlm_t rlm_result, int frame, slot_t slot, NR_UE_MAC_INST_t *mac)
 {
-  if (rlm_result == RLM_no_monitoring)
+  if (rlm_result == RLM_no_monitoring || !nr_mac_is_tdm_slot_active(mac, (frame_t)frame, slot))
     return;
   bool is_sync = rlm_result == RLM_in_sync ? true : false;
   nr_mac_rrc_sync_ind(mac->ue_id, frame, is_sync);
@@ -221,7 +221,7 @@ static void handle_rlm(rlm_t rlm_result, int frame, NR_UE_MAC_INST_t *mac)
 
 static int8_t handle_l1_measurements(NR_UE_MAC_INST_t *mac, frame_t frame, int slot, fapi_nr_l1_measurements_t *l1_measurements)
 {
-  handle_rlm(l1_measurements->radiolink_monitoring, frame, mac);
+  handle_rlm(l1_measurements->radiolink_monitoring, frame, slot, mac);
   nr_ue_process_l1_measurements(mac, frame, slot, l1_measurements);
   return 0;
 }
@@ -311,6 +311,7 @@ static uint32_t nr_ue_dl_processing(NR_UE_MAC_INST_t *mac, nr_downlink_indicatio
         case FAPI_NR_RX_PDU_TYPE_SSB:
           handle_rlm(rx_indication_body.ssb_pdu.radiolink_monitoring,
                      dl_info->frame,
+                     dl_info->slot,
                      mac);
           if(rx_indication_body.ssb_pdu.decoded_pdu) {
             ret_mask |= (handle_bcch_bch(mac,

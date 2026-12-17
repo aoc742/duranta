@@ -88,6 +88,7 @@ typedef RrcMacInSyncInd RrcMacOutOfSyncInd;
 typedef struct NRRrcMacSyncInd_s {
   uint32_t frame;
   bool in_sync;
+  int gnb_index;
 } NRRrcMacSyncInd;
 
 typedef struct RrcMacBcchDataReq_s {

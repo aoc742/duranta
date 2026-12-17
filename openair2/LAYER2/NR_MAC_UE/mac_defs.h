@@ -139,7 +139,8 @@
   UE_STATE(UE_IDLE) \
   UE_STATE(UE_PERFORMING_RA) \
   UE_STATE(UE_CONNECTED) \
-  UE_STATE(UE_DETACHING)
+  UE_STATE(UE_DETACHING) \
+  UE_STATE(UE_NRDC_IDLE)
 
 // ===============================================
 // SSB to RO mapping public defines and structures
@@ -197,6 +198,7 @@ typedef enum {
   UL_SYNC_LOST_T430_EXPIRED,
   T304_EXPIRED,
   REJECT,
+  GO_TO_NRDC_IDLE,
 } NR_UE_MAC_reset_cause_t;
 
 typedef struct {
@@ -999,6 +1001,11 @@ typedef struct NR_UE_MAC_INST_s {
                               void *ctx);
     void *on_iab_dci_2_5_ctx;
   } iab_dci_2_5_cfg;
+
+  /* Single-RF NR-DC TDD TDM active-slot mask (when !simultaneousRxTx-IAB-MultipleParents) */
+  bool tdm_slot_mask_enabled;
+  uint16_t tdm_period_slots;
+  uint64_t tdm_active_slot_mask[3];
 } NR_UE_MAC_INST_t;
 
 static inline int GET_NTN_UE_K_OFFSET(const fapi_nr_ntn_config_t *ntn_ta, int scs)

@@ -53,7 +53,17 @@
     exit(1); \
   } while (0)
 
+#include <stdatomic.h>
+
 static nr_pdcp_ue_manager_t *nr_pdcp_ue_manager;
+static _Atomic(int) g_srb3_rlc_ue_id = -1;
+static _Atomic(ue_id_t) g_srb3_pdcp_ue_id = 0;
+
+void nr_pdcp_set_srb3_rlc_ue_id(ue_id_t pdcp_ue_id, int rlc_ue_id)
+{
+  atomic_store(&g_srb3_pdcp_ue_id, pdcp_ue_id);
+  atomic_store(&g_srb3_rlc_ue_id, rlc_ue_id);
+}
 
 /* necessary globals for OAI, not used internally */
 hash_table_t  *pdcp_coll_p;
@@ -66,7 +76,7 @@ nr_pdcp_entity_t *nr_pdcp_get_rb(nr_pdcp_ue_t *ue, int rb_id, bool srb_flag)
   nr_pdcp_entity_t *rb;
 
   if (srb_flag) {
-    if (rb_id < 1 || rb_id > 2)
+    if (rb_id < 1 || rb_id > 3)
       rb = NULL;
     else
       rb = ue->srb[rb_id - 1];
@@ -507,6 +517,7 @@ srb_found:
     MessageDef *message_p = itti_alloc_new_message(TASK_PDCP_UE, 0, NR_RRC_DCCH_DATA_IND);
     AssertFatal(message_p != NULL, "OUT OF MEMORY\n");
     NR_RRC_DCCH_DATA_IND(message_p).dcch_index = srb_id;
+    NR_RRC_DCCH_DATA_IND(message_p).gNB_index = (srb_id == 3) ? 1 : 0;
     NR_RRC_DCCH_DATA_IND(message_p).sdu_p = rrc_buffer_p;
     NR_RRC_DCCH_DATA_IND(message_p).sdu_size = size;
     memcpy(&NR_RRC_DCCH_DATA_IND(message_p).msg_integrity, msg_integrity, sizeof(*msg_integrity));
@@ -518,7 +529,12 @@ srb_found:
 void deliver_pdu_srb_rlc(void *deliver_pdu_data, ue_id_t ue_id, int srb_id,
                          char *buf, int size, int sdu_id)
 {
-  protocol_ctxt_t ctxt = { .enb_flag = 1, .rntiMaybeUEid = ue_id };
+  ue_id_t target_ue_id = ue_id;
+  const int srb3_rlc = atomic_load(&g_srb3_rlc_ue_id);
+  if (srb_id == 3 && srb3_rlc >= 0 && ue_id == atomic_load(&g_srb3_pdcp_ue_id)) {
+    target_ue_id = (ue_id_t)srb3_rlc;
+  }
+  protocol_ctxt_t ctxt = { .enb_flag = 1, .rntiMaybeUEid = target_ue_id };
   uint8_t *memblock = malloc16(size);
   memcpy(memblock, buf, size);
   enqueue_rlc_data_req(&ctxt, 1, srb_id, sdu_id, 0, size, memblock);

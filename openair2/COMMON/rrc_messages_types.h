@@ -433,6 +433,7 @@ typedef struct rlc_sdu_indication_s {
 
 typedef struct {
   int ue_id;
+  int gnb_index;
 } RlcMaxRtxIndication;
 
 typedef struct {

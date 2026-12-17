@@ -50,6 +50,9 @@ extern uint16_t ue_id_g;
 #define  CONFIG_HLP_IAB_IPSEC_SPI_BASE    "Base SPI value for deterministic F1-C/F1-U IPsec SA derivation (default 0x10000)\n"
 #define  CONFIG_HLP_IAB_RT_PRIO           "Real-time SCHED_FIFO priority (0=disabled, 1..99) for IAB BAP/IPC/TUN threads (default 0)\n"
 #define  CONFIG_HLP_IAB_CPU_CORE          "CPU core affinity (-1=unpinned) for IAB BAP/IPC/TUN threads (default -1)\n"
+#define  CONFIG_HLP_IAB_NRDC              "Enable 3GPP NR-DC dual-parent IAB-MT operation (1 RRC/NAS + 2 MAC/PHY/RU, default 0)\n"
+#define  CONFIG_HLP_IAB_NRDC_FAST_RLF_MS  "Fast BH-RLF detection threshold in ms for NR-DC failover (default 20)\n"
+#define  CONFIG_HLP_IAB_SIMULT_RX_TX      "Enable simultaneous Rx/Tx capability for IAB multiple parents (Rel-17, default 1)\n"
 
 /***************************************************************************************************************************************/
 /* command line options definitions, CMDLINE_XXXX_DESC macros are used to initialize paramdef_t arrays which are then used as argument
@@ -118,6 +121,9 @@ extern uint16_t ue_id_g;
   {"iab-ipsec-spi-base",           CONFIG_HLP_IAB_IPSEC_SPI_BASE,0,              .uptr=&nrUE_params.ipsec_spi_base,         .defuintval=0x10000, TYPE_UINT,   0}, \
   {"iab-rt-prio",                  CONFIG_HLP_IAB_RT_PRIO,       0,              .iptr=&nrUE_params.iab_rt_priority,        .defintval=0,      TYPE_INT,      0}, \
   {"iab-cpu-core",                 CONFIG_HLP_IAB_CPU_CORE,      0,              .iptr=&nrUE_params.iab_cpu_core,           .defintval=-1,     TYPE_INT,      0}, \
+  {"iab-nrdc",                     CONFIG_HLP_IAB_NRDC,          PARAMFLAG_BOOL, .iptr=&nrUE_params.nrdc_enabled,           .defintval=0,      TYPE_INT,      0}, \
+  {"iab-nrdc-fast-rlf-ms",         CONFIG_HLP_IAB_NRDC_FAST_RLF_MS, 0,           .iptr=&nrUE_params.iab_nrdc_fast_rlf_ms,  .defintval=20,     TYPE_INT,      0}, \
+  {"iab-simultaneous-rx-tx",       CONFIG_HLP_IAB_SIMULT_RX_TX,  0,              .iptr=&nrUE_params.iab_simultaneous_rx_tx, .defintval=1,   TYPE_INT,      0}, \
 }
 // clang-format on
 
@@ -179,6 +185,9 @@ typedef struct {
   uint32_t ipsec_spi_base;
   int iab_rt_priority;
   int iab_cpu_core;
+  int nrdc_enabled;
+  int iab_nrdc_fast_rlf_ms;
+  int iab_simultaneous_rx_tx;
 } nrUE_params_t;
 extern uint64_t get_nrUE_optmask(void);
 extern uint64_t set_nrUE_optmask(uint64_t bitmask);

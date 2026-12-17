@@ -127,6 +127,7 @@ int nr_rlc_update_bh_rlc_peer(int ue_id, uint16_t bh_rlc_ch_id, uint16_t new_pee
 void nr_rlc_bh_refresh_fc_feedback(int ue_id);
 int nr_rlc_bh_data_req(int ue_id, uint16_t bh_rlc_ch_id, const uint8_t *buf, size_t len);
 uint32_t nr_rlc_bh_get_avail_buf_kb(int ue_id, uint16_t bh_rlc_ch_id);
+void nr_rlc_set_srb3_pdcp_ue_id(int rlc_ue_id, int pdcp_ue_id);
 
 #ifdef __cplusplus
 }

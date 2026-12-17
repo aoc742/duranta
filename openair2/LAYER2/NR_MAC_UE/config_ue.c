@@ -559,7 +559,8 @@ static void config_common_ue(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommon_t
 
   // carrier config
   LOG_D(MAC, "[UE %d] Entering UE Config Common\n", mac->ue_id);
-  mac->numerology = *scc->ssbSubcarrierSpacing;
+  const int ssb_scs = scc->ssbSubcarrierSpacing ? (int)*scc->ssbSubcarrierSpacing : mac->numerology;
+  mac->numerology = ssb_scs;
 
   AssertFatal(scc->downlinkConfigCommon, "Not expecting downlinkConfigCommon to be NULL here\n");
   NR_FrequencyInfoDL_t *frequencyInfoDL = scc->downlinkConfigCommon->frequencyInfoDL;
@@ -575,16 +576,16 @@ static void config_common_ue(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommon_t
     cfg->carrier_config.dl_bandwidth = get_supported_bw_mhz(mac->frequency_range, bw_index);
 
     cfg->carrier_config.dl_frequency = from_nrarfcn(mac->nr_band,
-                                                    *scc->ssbSubcarrierSpacing,
+                                                    ssb_scs,
                                                     frequencyInfoDL->absoluteFrequencyPointA)
                                        / 1000; // freq in kHz
     LOG_I(NR_MAC,
-          "[UE %d] Set dl_frequency=%u kHz (from absoluteFrequencyPointA=%ld, band=%d, scs=%ld)\n",
+          "[UE %d] Set dl_frequency=%u kHz (from absoluteFrequencyPointA=%ld, band=%d, scs=%d)\n",
           mac->ue_id,
           cfg->carrier_config.dl_frequency,
           frequencyInfoDL->absoluteFrequencyPointA,
           mac->nr_band,
-          *scc->ssbSubcarrierSpacing);
+          ssb_scs);
 
     for (int i = 0; i < 5; i++) {
       if (i == frequencyInfoDL->scs_SpecificCarrierList.list.array[0]->subcarrierSpacing) {
@@ -615,7 +616,7 @@ static void config_common_ue(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommon_t
 
     if (UL_pointA)
       cfg->carrier_config.uplink_frequency = from_nrarfcn(*frequencyInfoUL->frequencyBandList->list.array[0],
-                                                          *scc->ssbSubcarrierSpacing,
+                                                          ssb_scs,
                                                           *UL_pointA)
                                              / 1000; // freq in kHz
 
@@ -631,13 +632,13 @@ static void config_common_ue(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommon_t
   }
 
   // cell config
-  cfg->cell_config.phy_cell_id = *scc->physCellId;
+  cfg->cell_config.phy_cell_id = scc->physCellId ? (uint16_t)*scc->physCellId : mac->physCellId;
   cfg->cell_config.frame_duplex_type = frame_type;
   cfg->cell_config.N_TA_offset = get_ta_offset(scc->n_TimingAdvanceOffset);
 
   // SSB config
   cfg->ssb_config.ss_pbch_power = scc->ss_PBCH_BlockPower;
-  cfg->ssb_config.scs_common = *scc->ssbSubcarrierSpacing;
+  cfg->ssb_config.scs_common = ssb_scs;
 
   // SSB Table config
   if (frequencyInfoDL && frequencyInfoDL->absoluteFrequencySSB) {
@@ -645,37 +646,41 @@ static void config_common_ue(NR_UE_MAC_INST_t *mac, NR_ServingCellConfigCommon_t
                                                                  frequencyInfoDL->absoluteFrequencyPointA,
                                                                  cfg->ssb_config.scs_common,
                                                                  mac->frequency_range);
-    cfg->ssb_table.ssb_period = *scc->ssb_periodicityServingCell;
+    cfg->ssb_table.ssb_period = scc->ssb_periodicityServingCell
+                                    ? *scc->ssb_periodicityServingCell
+                                    : NR_ServingCellConfigCommon__ssb_periodicityServingCell_ms20;
     // NSA -> take ssb offset from SCS
     cfg->ssb_table.ssb_subcarrier_offset = get_ssb_subcarrier_offset(*frequencyInfoDL->absoluteFrequencySSB,
                                                                      frequencyInfoDL->absoluteFrequencyPointA,
                                                                      cfg->ssb_config.scs_common);
-    cfg->ssb_table.ssb_case = set_ssb_case(*scc->ssbSubcarrierSpacing, mac->nr_band);
+    cfg->ssb_table.ssb_case = set_ssb_case(ssb_scs, mac->nr_band);
   }
 
-  switch (scc->ssb_PositionsInBurst->present) {
-  case 1 :
-    cfg->ssb_table.ssb_mask_list[0].ssb_mask = ((uint32_t) scc->ssb_PositionsInBurst->choice.shortBitmap.buf[0]) << 24;
-    cfg->ssb_table.ssb_mask_list[1].ssb_mask = 0;
-    break;
-  case 2 :
-    cfg->ssb_table.ssb_mask_list[0].ssb_mask = ((uint32_t) scc->ssb_PositionsInBurst->choice.mediumBitmap.buf[0]) << 24;
-    cfg->ssb_table.ssb_mask_list[1].ssb_mask = 0;
-    break;
-  case 3 :
-    cfg->ssb_table.ssb_mask_list[0].ssb_mask = 0;
-    cfg->ssb_table.ssb_mask_list[1].ssb_mask = 0;
-    for (int i = 0; i < 4; i++) {
-      cfg->ssb_table.ssb_mask_list[0].ssb_mask += (uint32_t) scc->ssb_PositionsInBurst->choice.longBitmap.buf[3 - i] << i * 8;
-      cfg->ssb_table.ssb_mask_list[1].ssb_mask += (uint32_t) scc->ssb_PositionsInBurst->choice.longBitmap.buf[7 - i] << i * 8;
+  if (scc->ssb_PositionsInBurst) {
+    switch (scc->ssb_PositionsInBurst->present) {
+    case 1 :
+      cfg->ssb_table.ssb_mask_list[0].ssb_mask = ((uint32_t) scc->ssb_PositionsInBurst->choice.shortBitmap.buf[0]) << 24;
+      cfg->ssb_table.ssb_mask_list[1].ssb_mask = 0;
+      break;
+    case 2 :
+      cfg->ssb_table.ssb_mask_list[0].ssb_mask = ((uint32_t) scc->ssb_PositionsInBurst->choice.mediumBitmap.buf[0]) << 24;
+      cfg->ssb_table.ssb_mask_list[1].ssb_mask = 0;
+      break;
+    case 3 :
+      cfg->ssb_table.ssb_mask_list[0].ssb_mask = 0;
+      cfg->ssb_table.ssb_mask_list[1].ssb_mask = 0;
+      for (int i = 0; i < 4; i++) {
+        cfg->ssb_table.ssb_mask_list[0].ssb_mask += (uint32_t) scc->ssb_PositionsInBurst->choice.longBitmap.buf[3 - i] << i * 8;
+        cfg->ssb_table.ssb_mask_list[1].ssb_mask += (uint32_t) scc->ssb_PositionsInBurst->choice.longBitmap.buf[7 - i] << i * 8;
+      }
+      break;
+    default:
+      AssertFatal(1==0,"SSB bitmap size value %d undefined (allowed values 1,2,3) \n", scc->ssb_PositionsInBurst->present);
     }
-    break;
-  default:
-    AssertFatal(1==0,"SSB bitmap size value %d undefined (allowed values 1,2,3) \n", scc->ssb_PositionsInBurst->present);
   }
 
   int period_idx = mac->tdd_UL_DL_ConfigurationCommon ? get_tdd_period_idx(mac->tdd_UL_DL_ConfigurationCommon) : 0;
-  config_frame_structure(*scc->ssbSubcarrierSpacing,
+  config_frame_structure(ssb_scs,
                          mac->tdd_UL_DL_ConfigurationCommon,
                          period_idx,
                          frame_type,
@@ -2138,6 +2143,18 @@ void nr_rrc_mac_config_req_reset(module_id_t module_id, NR_UE_MAC_reset_cause_t 
       mac->phy_config.config_req.carrier_config.dl_frequency = mac->ho_source.dl_frequency;
       mac->phy_config.config_req.carrier_config.uplink_frequency = mac->ho_source.uplink_frequency;
       break;
+    case GO_TO_NRDC_IDLE:
+      reset_ra(mac, true);
+      reset_mac_inst(mac);
+      nr_ue_reset_sync_state(mac, false);
+      release_mac_configuration(mac, cause);
+      reset_iab_dci_2_5_runtime_cfg(mac);
+      nr_mac_release_all_bh_lcs(mac);
+      mac->tdm_slot_mask_enabled = false;
+      mac->tdm_period_slots = 0;
+      memset(mac->tdm_active_slot_mask, 0, sizeof(mac->tdm_active_slot_mask));
+      mac->state = UE_NRDC_IDLE;
+      break;
     default:
       AssertFatal(false, "Invalid MAC reset cause %d\n", cause);
   }
@@ -2447,10 +2464,16 @@ static void handle_reconfiguration_with_sync(NR_UE_MAC_INST_t *mac,
     build_ssb_list(mac);
 
     const int bwp_id = 0;
-    if (scc->downlinkConfigCommon)
+    if (scc->downlinkConfigCommon) {
       configure_common_BWP_dl(mac, bwp_id, scc->downlinkConfigCommon->initialDownlinkBWP);
-    if (scc->uplinkConfigCommon)
+      if (!mac->current_DL_BWP)
+        mac->current_DL_BWP = get_dl_bwp_structure(mac, bwp_id, false);
+    }
+    if (scc->uplinkConfigCommon) {
       configure_common_BWP_ul(mac, bwp_id, scc->uplinkConfigCommon->initialUplinkBWP);
+      if (!mac->current_UL_BWP)
+        mac->current_UL_BWP = get_ul_bwp_structure(mac, bwp_id, false);
+    }
 
     // Update PDCCH config as MAC configuration has changed
     // Used only in SA mode.
@@ -2681,7 +2704,7 @@ static uint32_t get_data_inactivity_timer(long setup)
 static void configure_maccellgroup(NR_UE_MAC_INST_t *mac, const NR_MAC_CellGroupConfig_t *mcg)
 {
   NR_UE_SCHEDULING_INFO *si = &mac->scheduling_info;
-  int scs = mac->current_UL_BWP->scs;
+  int scs = mac->current_UL_BWP ? mac->current_UL_BWP->scs : (mac->current_DL_BWP ? mac->current_DL_BWP->scs : mac->numerology);
   if (mcg->drx_Config)
     LOG_E(NR_MAC, "DRX not implemented! Configuration not handled!\n");
   if (mcg->schedulingRequestConfig) {
@@ -2784,7 +2807,7 @@ static void configure_maccellgroup(NR_UE_MAC_INST_t *mac, const NR_MAC_CellGroup
       if (!mac->data_inactivity_timer)
         mac->data_inactivity_timer = calloc(1, sizeof(*mac->data_inactivity_timer));
       uint32_t timer_s = get_data_inactivity_timer(setup_release->choice.setup); // timer in seconds
-      int scs = mac->current_DL_BWP->scs;
+      int scs = mac->current_DL_BWP ? mac->current_DL_BWP->scs : (mac->current_UL_BWP ? mac->current_UL_BWP->scs : mac->numerology);
       nr_timer_setup(mac->data_inactivity_timer, (timer_s * 1000) << scs, 1); // 1 slot update rate
     }
   }
@@ -3159,6 +3182,8 @@ static void configure_BWPs(NR_UE_MAC_INST_t *mac, NR_ServingCellConfig_t *scd)
   if (scd->firstActiveDownlinkBWP_Id) {
     mac->current_DL_BWP = get_dl_bwp_structure(mac, *scd->firstActiveDownlinkBWP_Id, false);
     AssertFatal(mac->current_DL_BWP, "Couldn't find DL-BWP %ld\n", *scd->firstActiveDownlinkBWP_Id);
+  } else if (!mac->current_DL_BWP) {
+    mac->current_DL_BWP = get_dl_bwp_structure(mac, 0, false);
   }
 
   if (scd->uplinkConfig) {
@@ -3181,6 +3206,8 @@ static void configure_BWPs(NR_UE_MAC_INST_t *mac, NR_ServingCellConfig_t *scd)
     if (scd->uplinkConfig->firstActiveUplinkBWP_Id) {
       mac->current_UL_BWP = get_ul_bwp_structure(mac, *scd->uplinkConfig->firstActiveUplinkBWP_Id, false);
       AssertFatal(mac->current_UL_BWP, "Couldn't find UL-BWP %ld\n", *scd->uplinkConfig->firstActiveUplinkBWP_Id);
+    } else if (!mac->current_UL_BWP) {
+      mac->current_UL_BWP = get_ul_bwp_structure(mac, 0, false);
     }
   }
 }
@@ -3193,8 +3220,10 @@ static void handle_mac_uecap_info(NR_UE_MAC_INST_t *mac, NR_UE_NR_Capability_t *
   int dl_id = mac->uecap_fs_ids.dl_feature_set_percc_id;
   if (fs_dlcc_list && dl_id > 0 && dl_id <= fs_dlcc_list->list.count) {
     NR_FeatureSetDownlinkPerCC_t *fs_dl_cc = fs_dlcc_list->list.array[dl_id - 1];
-    AssertFatal(mac->current_DL_BWP->scs == fs_dl_cc->supportedSubcarrierSpacingDL,
-                "BWP subcarrier spacing doesn't match with featureSetsDownlinkPerCC\n");
+    if (mac->current_DL_BWP) {
+      AssertFatal(mac->current_DL_BWP->scs == fs_dl_cc->supportedSubcarrierSpacingDL,
+                  "BWP subcarrier spacing doesn't match with featureSetsDownlinkPerCC\n");
+    }
     // No "oneLayer" value exists: single-layer PDSCH is baseline and never reported,
     // so absence here means 1 layer, not "unknown" (PDSCH always needs >= 1).
     mac->uecap_maxMIMO_PDSCH_layers = fs_dl_cc->maxNumberMIMO_LayersPDSCH ? 2 << *fs_dl_cc->maxNumberMIMO_LayersPDSCH : 1;
@@ -3203,8 +3232,10 @@ static void handle_mac_uecap_info(NR_UE_MAC_INST_t *mac, NR_UE_NR_Capability_t *
   int ul_id = mac->uecap_fs_ids.ul_feature_set_percc_id;
   if (fs_ulcc_list && ul_id > 0 && ul_id <= fs_ulcc_list->list.count) {
     NR_FeatureSetUplinkPerCC_t *fs_ul_cc = fs_ulcc_list->list.array[ul_id - 1];
-    AssertFatal(mac->current_UL_BWP->scs == fs_ul_cc->supportedSubcarrierSpacingUL,
-                "BWP subcarrier spacing doesn't match with featureSetsUplinkPerCC\n");
+    if (mac->current_UL_BWP) {
+      AssertFatal(mac->current_UL_BWP->scs == fs_ul_cc->supportedSubcarrierSpacingUL,
+                  "BWP subcarrier spacing doesn't match with featureSetsUplinkPerCC\n");
+    }
     if (fs_ul_cc->maxNumberMIMO_LayersNonCB_PUSCH)
       mac->uecap_maxMIMO_PUSCH_layers_nocb = 1 << *fs_ul_cc->maxNumberMIMO_LayersNonCB_PUSCH;
     if (fs_ul_cc->mimo_CB_PUSCH && fs_ul_cc->mimo_CB_PUSCH->maxNumberMIMO_LayersCB_PUSCH)
@@ -3339,10 +3370,11 @@ void nr_rrc_mac_config_req_cg(module_id_t module_id,
   if (cell_group_config->mac_CellGroupConfig)
     configure_maccellgroup(mac, cell_group_config->mac_CellGroupConfig);
 
+  const int ul_scs = mac->current_UL_BWP ? mac->current_UL_BWP->scs : (mac->current_DL_BWP ? mac->current_DL_BWP->scs : mac->numerology);
   for (int j = 0; j < mac->TAG_list.count; j++) {
     // apply the Timing Advance Command for the indicated TAG
     if (mac->TAG_list.array[j]->tag_Id == mac->tag_Id)
-      configure_timeAlignmentTimer(&mac->time_alignment_timer, mac->TAG_list.array[j]->timeAlignmentTimer, mac->current_UL_BWP->scs);
+      configure_timeAlignmentTimer(&mac->time_alignment_timer, mac->TAG_list.array[j]->timeAlignmentTimer, ul_scs);
   }
 
   configure_logicalChannelBearer(mac, cell_group_config->rlc_BearerToAddModList, cell_group_config->rlc_BearerToReleaseList);
@@ -3351,21 +3383,24 @@ void nr_rrc_mac_config_req_cg(module_id_t module_id,
   bool has_iab_res = (cell_group_config->ext4 && cell_group_config->ext4->iab_ResourceConfigToAddModList_r17);
   if (has_iab_bh || has_iab_res) {
     uint8_t default_gs[8] = {2, 2, 2, 2, 2, 2, 2, 2};
-    uint8_t scs = mac->current_UL_BWP ? (uint8_t)mac->current_UL_BWP->scs : 1;
-    nr_ue_trigger_desired_guard_symbols(mac, (uint8_t)mac->servCellIndex, scs, default_gs);
+    nr_ue_trigger_desired_guard_symbols(mac, (uint8_t)mac->servCellIndex, (uint8_t)ul_scs, default_gs);
   }
 
   if (ue_Capability) {
+    const int dl_scs = mac->current_DL_BWP ? mac->current_DL_BWP->scs : (mac->current_UL_BWP ? mac->current_UL_BWP->scs : 1);
     mac->uecap_fs_ids = get_feature_set_ids(ue_Capability,
                                             mac->nr_band,
-                                            mac->current_DL_BWP->scs,
+                                            dl_scs,
                                             mac->phy_config.config_req.carrier_config.dl_bandwidth,
                                             IS_SA_MODE(get_softmodem_params()) ? NR_SA : EN_DC);
     handle_mac_uecap_info(mac, ue_Capability);
   }
 
-  if (!mac->dl_config_request || !mac->ul_config_request)
-    ue_init_config_request(mac, mac->frame_structure.numb_slots_frame);
+  if (!mac->dl_config_request || !mac->ul_config_request) {
+    const int n_slots = mac->frame_structure.numb_slots_frame > 0 ? mac->frame_structure.numb_slots_frame
+                                                                  : get_slots_per_frame_from_scs(mac->numerology);
+    ue_init_config_request(mac, n_slots);
+  }
   ret = pthread_mutex_unlock(&mac->if_mutex);
   AssertFatal(!ret, "mutex failed %d\n", ret);
 }
@@ -3509,4 +3544,52 @@ void nr_mac_iab_get_last_rx_sfn_slot(module_id_t module_id, uint16_t *out_sfn, u
     *out_sfn = mac->iab_last_rx_sfn;
   if (out_slot)
     *out_slot = mac->iab_last_rx_slot;
+}
+
+void nr_mac_set_iab_tdm_mask(module_id_t module_id, bool enabled, uint16_t period_slots, const uint64_t active_mask[3])
+{
+  NR_UE_MAC_INST_t *mac = get_mac_inst(module_id);
+  if (!mac)
+    return;
+  int ret = pthread_mutex_lock(&mac->if_mutex);
+  AssertFatal(!ret, "mutex failed %d\n", ret);
+  mac->tdm_slot_mask_enabled = enabled && (period_slots > 0);
+  mac->tdm_period_slots = period_slots;
+  if (active_mask) {
+    memcpy(mac->tdm_active_slot_mask, active_mask, sizeof(mac->tdm_active_slot_mask));
+  } else {
+    memset(mac->tdm_active_slot_mask, 0, sizeof(mac->tdm_active_slot_mask));
+  }
+  ret = pthread_mutex_unlock(&mac->if_mutex);
+  AssertFatal(!ret, "mutex failed %d\n", ret);
+}
+
+bool nr_mac_is_tdm_slot_active(const NR_UE_MAC_INST_t *mac, frame_t frame, slot_t slot)
+{
+  if (!mac || !mac->tdm_slot_mask_enabled || mac->tdm_period_slots == 0)
+    return true;
+  uint32_t slots_per_frame = (mac->frame_structure.numb_slots_frame > 0)
+                                 ? (uint32_t)mac->frame_structure.numb_slots_frame
+                                 : (uint32_t)get_slots_per_frame_from_scs(mac->numerology);
+  if (slots_per_frame == 0u)
+    slots_per_frame = 20u;
+  const uint32_t global_slot = (uint32_t)frame * slots_per_frame + (uint32_t)slot;
+  const uint32_t s = global_slot % (uint32_t)mac->tdm_period_slots;
+  if (s >= 192u)
+    return false;
+  return ((mac->tdm_active_slot_mask[s >> 6] >> (s & 63u)) & 1ULL) != 0ULL;
+}
+
+void nr_mac_release_all_bh_lcs(NR_UE_MAC_INST_t *mac)
+{
+  if (!mac)
+    return;
+  for (int i = mac->lc_ordered_list.count - 1; i >= 0; i--) {
+    nr_lcordered_info_t *lc = mac->lc_ordered_list.array[i];
+    if (lc && nr_mac_is_bh_elcid((logical_chan_id_t)lc->lcid)) {
+      asn_sequence_del(&mac->lc_ordered_list, i, 1);
+    }
+  }
+  memset(mac->scheduling_info.bh_lc_table, 0, sizeof(mac->scheduling_info.bh_lc_table));
+  mac->scheduling_info.iab_ext_lcg_enabled = false;
 }

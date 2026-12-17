@@ -113,7 +113,7 @@ void nr_pdcp_manager_remove_ue(nr_pdcp_ue_manager_t *_m, ue_id_t UEid)
 
   ue = m->ue_list[i];
 
-  for (j = 0; j < 2; j++)
+  for (j = 0; j < 3; j++)
     if (ue->srb[j] != NULL)
       ue->srb[j]->delete_entity(ue->srb[j]);
 
@@ -142,7 +142,7 @@ void nr_pdcp_manager_remove_ue(nr_pdcp_ue_manager_t *_m, ue_id_t UEid)
 /* must be called with lock acquired */
 void nr_pdcp_ue_add_srb_pdcp_entity(nr_pdcp_ue_t *ue, int srb_id, nr_pdcp_entity_t *entity)
 {
-  if (srb_id < 1 || srb_id > 2) {
+  if (srb_id < 1 || srb_id > 3) {
     LOG_E(PDCP, "%s:%d:%s: fatal, bad srb id\n", __FILE__, __LINE__, __FUNCTION__);
     exit(1);
   }
